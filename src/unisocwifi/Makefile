@@ -46,6 +46,7 @@ ccflags-y += -DTCPACK_DELAY_SUPPORT
 ifneq ($(TARGET_BUILD_VARIANT),user)
 ccflags-y += -DWL_CONFIG_DEBUG
 endif
+#ccflags-y += -DSPRDWL_DEBUG_FW_CMD
 ccflags-y += -DSPLIT_STACK
 ccflags-y += -DOTT_UWE
 #ccflags-y += -DCP2_RESET_SUPPORT

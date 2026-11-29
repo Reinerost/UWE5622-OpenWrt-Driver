@@ -830,6 +830,8 @@ static int sprdwl_cfg80211_start_ap(struct wiphy *wiphy,
 	u16 chn = 0;
 	u8 *head, *tail;
 	int head_len, tail_len;
+	const size_t ie_offset =
+		offsetof(struct ieee80211_mgmt, u.beacon.variable);
 
 	wl_ndev_log(L_DBG, ndev, "%s\n", __func__);
 
@@ -889,6 +891,33 @@ static int sprdwl_cfg80211_start_ap(struct wiphy *wiphy,
 		tail_len = beacon->tail_len;
 	}
 
+	/*
+	 * The SC2355 firmware requires a DS Parameter Set IE
+	 * in the START_AP beacon template even for 5 GHz APs.
+	 * Add it only if it is missing from the beacon.
+	 */
+	if (settings->chandef.chan->band == NL80211_BAND_5GHZ &&
+		head_len >= ie_offset &&
+		!cfg80211_find_ie(WLAN_EID_DS_PARAMS,
+				  head + ie_offset,
+				  head_len - ie_offset) &&
+		!cfg80211_find_ie(WLAN_EID_DS_PARAMS,
+						  tail, tail_len)) {
+		head[head_len++] = WLAN_EID_DS_PARAMS;
+		head[head_len++] = 1;
+		head[head_len++] = ieee80211_frequency_to_channel(
+			settings->chandef.chan->center_freq);
+
+#ifdef SPRDWL_DEBUG_FW_CMD
+		wl_err("AP: added DS Parameter Set\n");
+#endif
+	}
+#ifdef SPRDWL_DEBUG_FW_CMD
+		wl_err("AP channel: freq=%u, channel=%u, width=%d\n",
+		   settings->chandef.chan->center_freq,
+		   settings->chandef.chan->hw_value,
+		   settings->chandef.width);
+#endif
 	sprdwl_change_beacon(vif, beacon);
 
 	if (!beacon->head) {

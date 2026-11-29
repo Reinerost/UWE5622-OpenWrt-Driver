@@ -633,6 +633,19 @@ int sprdwl_cmd_send_recv(struct sprdwl_priv *priv,
 #endif
 
 	if (ret != -1) {
+#ifdef SPRDWL_DEBUG_FW_CMD
+		hdr = (struct sprdwl_cmd_hdr *)cmd->data;
+		if (cmd_id == WIFI_CMD_START_AP ||
+			cmd_id == WIFI_CMD_SET_CHANNEL) {
+			wl_err("%s response: ret=%d, status=%d, plen=%u, hdr_size=%zu\n",
+				   cmd2str(cmd_id), ret, hdr->status,
+				   le16_to_cpu(hdr->plen), sizeof(*hdr));
+
+			print_hex_dump(KERN_ERR, "CMD RSP: ",
+						   DUMP_PREFIX_OFFSET, 16, 1,
+				  hdr, le16_to_cpu(hdr->plen), false);
+			}
+#endif
 		if (rbuf && rlen && *rlen) {
 			hdr = (struct sprdwl_cmd_hdr *)cmd->data;
 			plen = le16_to_cpu(hdr->plen) - sizeof(*hdr);
@@ -1314,7 +1327,14 @@ int sprdwl_start_ap(struct sprdwl_priv *priv,
 	p = (struct sprdwl_cmd_start_ap *)msg->data;
 	p->len = cpu_to_le16(len);
 	memcpy((u8 *)p + sizeof(*p), beacon, len);
+#ifdef SPRDWL_DEBUG_FW_CMD
+	wl_err("START_AP TX: ctx_id=%u, beacon_len=%u, datalen=%u\n",
+		   vif_ctx_id, len, datalen);
 
+	print_hex_dump(KERN_ERR, "START_AP TX: ",
+				   DUMP_PREFIX_OFFSET, 16, 1,
+				p, datalen, false);
+#endif
 	return sprdwl_cmd_send_recv(priv, msg, CMD_WAIT_TIMEOUT, NULL, NULL);
 }
 

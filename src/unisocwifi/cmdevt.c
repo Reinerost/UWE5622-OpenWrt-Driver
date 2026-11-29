@@ -1046,22 +1046,22 @@ int sprdwl_get_fw_info(struct sprdwl_priv *priv)
 		}
 
 out:
-		wl_err("%s, drv_version=%d, fw_version=%d, compat_ver=%d\n", __func__,
+		wl_info("%s, drv_version=%d, fw_version=%d, compat_ver=%d\n", __func__,
 			(&priv->sync_api)->api_array[WIFI_CMD_GET_INFO].drv_version,
 			(&priv->sync_api)->api_array[WIFI_CMD_GET_INFO].fw_version,
 			compat_ver);
-		wl_err("chip_model:0x%x, chip_ver:0x%x\n",
+		wl_info("chip_model:0x%x, chip_ver:0x%x\n",
 			priv->chip_model, priv->chip_ver);
-		wl_err("fw_ver:%d, fw_std:0x%x, fw_capa:0x%x\n",
+		wl_info("fw_ver:%d, fw_std:0x%x, fw_capa:0x%x\n",
 			priv->fw_ver, priv->fw_std, priv->fw_capa);
 		if (is_valid_ether_addr(priv->mac_addr))
-			wl_err("mac_addr:%02x:%02x:%02x:%02x:%02x:%02x\n",
+			wl_info("mac_addr:%02x:%02x:%02x:%02x:%02x:%02x\n",
 				priv->mac_addr[0], priv->mac_addr[1], priv->mac_addr[2],
 				priv->mac_addr[3], priv->mac_addr[4], priv->mac_addr[5]);
-		wl_err("credit_capa:%s\n",
+		wl_info("credit_capa:%s\n",
 			(priv->credit_capa == TX_WITH_CREDIT) ?
 			"TX_WITH_CREDIT" : "TX_NO_CREDIT");
-		wl_err("ott support:%d\n", priv->ott_supt);
+		wl_info("ott support:%d\n", priv->ott_supt);
 	}
 
 	return ret;

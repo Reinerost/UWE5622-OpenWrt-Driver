@@ -12,7 +12,7 @@ MAC80211_SYMVERS:=$(KERNEL_BUILD_DIR)/symvers/mac80211.symvers
 define KernelPackage/uwe5622-bsp
   SUBMENU:=Wireless Drivers
   TITLE:=Unisoc UWE5622 SDIO BSP driver
-  DEPENDS:=+kmod-mmc +kmod-cfg80211 +kmod-rfkill +kmod-hci-uart +bluez-utils
+  DEPENDS:=+kmod-mmc +kmod-cfg80211 +kmod-rfkill +kmod-hci-uart +bluez-utils +@DRIVER_11AC_SUPPORT
   FILES:= \
 	$(PKG_BUILD_DIR)/unisocwcn/uwe5622_bsp_sdio.ko \
 	$(PKG_BUILD_DIR)/unisocwifi/sprdwl_ng.ko \

@@ -1455,7 +1455,7 @@ static struct sprdwl_vif *sprdwl_register_netdev(struct sprdwl_priv *priv,
 #endif
 
 	/* register new Ethernet interface */
-	ret = register_netdevice(ndev);
+	ret = cfg80211_register_netdevice(ndev);
 	if (ret) {
 		wl_ndev_log(L_ERR, ndev, "failed to regitster netdev(%d)!\n", ret);
 		goto err;
@@ -1474,10 +1474,12 @@ static void sprdwl_unregister_netdev(struct sprdwl_vif *vif)
 {
 	wl_info("iface '%s' deleted\n", vif->ndev->name);
 
+	sprdwl_deinit_vif(vif);
+
 	if (vif->priv->fw_capa & SPRDWL_CAPA_MC_FILTER)
 		kfree(vif->mc_filter);
-	sprdwl_deinit_vif(vif);
-	unregister_netdevice(vif->ndev);
+
+	cfg80211_unregister_wdev(&vif->wdev);
 }
 
 struct wireless_dev *sprdwl_add_iface(struct sprdwl_priv *priv,
@@ -1531,19 +1533,28 @@ static void sprdwl_del_all_ifaces(struct sprdwl_priv *priv)
 {
 	struct sprdwl_vif *vif;
 
+	rtnl_lock();
+
 next_intf:
 	spin_lock_bh(&priv->list_lock);
+
 	list_for_each_entry_reverse(vif, &priv->vif_list, vif_node) {
 		list_del(&vif->vif_node);
 		spin_unlock_bh(&priv->list_lock);
-		rtnl_lock();
+
+		if (vif->ndev)
+			dev_close(vif->ndev);
+
+		wiphy_lock(priv->wiphy);
 		sprdwl_del_iface(priv, vif);
-		rtnl_unlock();
+		wiphy_unlock(priv->wiphy);
+
 		goto next_intf;
 	}
 
 	spin_unlock_bh(&priv->list_lock);
 
+	rtnl_unlock();
 }
 
 static void sprdwl_init_debugfs(struct sprdwl_priv *priv)
@@ -1588,8 +1599,14 @@ int sprdwl_core_init(struct device *dev, struct sprdwl_priv *priv)
 	sprdwl_init_debugfs(priv);
 
 	rtnl_lock();
-	wdev = sprdwl_add_iface(priv, "wlan%d", NL80211_IFTYPE_STATION, NULL);
+	wiphy_lock(wiphy);
+
+	wdev = sprdwl_add_iface(priv, "wlan%d",
+					NL80211_IFTYPE_STATION, NULL);
+
+	wiphy_unlock(wiphy);
 	rtnl_unlock();
+
 	if (IS_ERR(wdev)) {
 		wiphy_unregister(wiphy);
 		ret = -ENXIO;
@@ -1598,8 +1615,14 @@ int sprdwl_core_init(struct device *dev, struct sprdwl_priv *priv)
 
 #ifdef CONFIG_P2P_INTF
 	rtnl_lock();
-	wdev = sprdwl_add_iface(priv, "p2p%d", NL80211_IFTYPE_P2P_DEVICE, NULL);
+	wiphy_lock(wiphy);
+
+	wdev = sprdwl_add_iface(priv, "p2p%d",
+					NL80211_IFTYPE_P2P_DEVICE, NULL);
+
+	wiphy_unlock(wiphy);
 	rtnl_unlock();
+
 	if (IS_ERR(wdev)) {
 		wiphy_unregister(wiphy);
 		ret = -ENXIO;

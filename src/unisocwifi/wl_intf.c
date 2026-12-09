@@ -16,6 +16,10 @@
  */
 
 #include <linux/ip.h>
+#include <linux/ipv6.h>
+#include <linux/tcp.h>
+#include <linux/udp.h>
+#include <linux/skbuff.h>
 #include "sprdwl.h"
 #include "wl_intf.h"
 #include "intf_ops.h"
@@ -714,12 +718,94 @@ out:
 	return ret;
 }
 
+static bool sprdwl_tx_csum_supported(struct sk_buff *skb,
+				    u8 *protocol, u16 *csum_offset)
+{
+	struct ethhdr *ethhdr;
+	struct iphdr *iph;
+	struct ipv6hdr *ip6h;
+	int start;
+	unsigned int expected;
+
+	if (skb->encapsulation)
+		return false;
+
+	if (skb_headlen(skb) < ETH_HLEN)
+		return false;
+
+	ethhdr = (struct ethhdr *)skb->data;
+	start = skb_checksum_start_offset(skb);
+
+	if (start < ETH_HLEN || start > 0xffff ||
+		start >= skb_headlen(skb))
+		return false;
+
+	switch (ethhdr->h_proto) {
+	case htons(ETH_P_IP):
+			if (skb_headlen(skb) < ETH_HLEN + sizeof(*iph))
+				return false;
+
+		iph = (struct iphdr *)(skb->data + ETH_HLEN);
+
+		if (iph->version != 4 || iph->ihl < 5)
+			return false;
+
+		expected = ETH_HLEN + iph->ihl * 4;
+		*protocol = iph->protocol;
+		break;
+
+	case htons(ETH_P_IPV6):
+			if (skb_headlen(skb) < ETH_HLEN + sizeof(*ip6h))
+				return false;
+
+		ip6h = (struct ipv6hdr *)(skb->data + ETH_HLEN);
+
+		if (ip6h->version != 6)
+			return false;
+
+		expected = ETH_HLEN + sizeof(*ip6h);
+		*protocol = ip6h->nexthdr;
+		break;
+
+	default:
+			return false;
+	}
+
+	if (start != expected)
+		return false;
+
+	switch (*protocol) {
+	case IPPROTO_TCP:
+			if (skb->csum_offset != offsetof(struct tcphdr, check))
+				return false;
+		break;
+
+	case IPPROTO_UDP:
+			if (skb->csum_offset != offsetof(struct udphdr, check))
+				return false;
+		break;
+
+	default:
+			return false;
+	}
+
+	if (start + skb->csum_offset + sizeof(__sum16) >
+		skb_headlen(skb))
+		return false;
+
+	*csum_offset = start;
+
+	return true;
+}
+
 int sprdwl_intf_fill_msdu_dscr(struct sprdwl_vif *vif,
 				   struct sk_buff *skb,
 				   u8 type,
 				   u8 offset)
 {
-	u8 protocol;
+	u8 protocol = 0;
+	u16 csum_offset = 0;
+	int ret;
 	struct tx_msdu_dscr *dscr;
 	struct sprdwl_intf *dev;
 	u8 lut_index;
@@ -729,6 +815,20 @@ int sprdwl_intf_fill_msdu_dscr(struct sprdwl_vif *vif,
 	bool is_vowifi2cmd = false;
 #define DSCR_LEN	11
 #define MSG_PTR_LEN 8
+
+	if (skb->ip_summed == CHECKSUM_PARTIAL) {
+		if (!sprdwl_tx_csum_supported(skb, &protocol,
+			&csum_offset)) {
+			ret = skb_checksum_help(skb);
+		if (ret) {
+			wl_err("%s: checksum calculation failed: %d\n",
+				   __func__, ret);
+			return ret;
+		}
+			}
+	}
+
+	ethhdr = (struct ethhdr *)skb->data;
 
 	if (ethhdr->h_proto == htons(ETH_P_ARP) ||
 		ethhdr->h_proto == htons(ETH_P_TDLS) ||
@@ -740,6 +840,7 @@ int sprdwl_intf_fill_msdu_dscr(struct sprdwl_vif *vif,
 
 	dev = (struct sprdwl_intf *)(vif->priv->hw_priv);
 	dscr_rsvd = INTF_IS_PCIE ? MSDU_DSCR_RSVD : 0;
+
 	if (skb_cow_head(skb, sizeof(struct tx_msdu_dscr) +
 		dev->hif_offset + MSG_PTR_LEN +
 		dscr_rsvd + offset + 5)) {
@@ -747,18 +848,13 @@ int sprdwl_intf_fill_msdu_dscr(struct sprdwl_vif *vif,
 	return -ENOMEM;
 		}
 
-		ethhdr = (struct ethhdr *)skb->data;
 		dev->skb_da = skb->data;
-
 		lut_index = sprdwl_find_lut_index(dev, vif);
-	if ((lut_index < 6) && (!sprdwl_is_group(dev->skb_da))) {
 		if ((lut_index < 6) && (!sprdwl_is_group(dev->skb_da))) {
 			wl_err("%s: no station for %pM, lut=%u, ctx=%u\n",
 				   __func__, dev->skb_da, lut_index, vif->ctx_id);
 			return -EPERM;
 		}
-		return -EPERM;
-	}
 	skb_push(skb, sizeof(struct tx_msdu_dscr) + offset + dscr_rsvd);
 	dscr = (struct tx_msdu_dscr *)(skb->data);
 	memset(dscr, 0x00, sizeof(struct tx_msdu_dscr));
@@ -782,17 +878,12 @@ int sprdwl_intf_fill_msdu_dscr(struct sprdwl_vif *vif,
 
 	if (skb->ip_summed == CHECKSUM_PARTIAL) {
 		dscr->tx_ctrl.checksum_offload = 1;
-		if (ethhdr->h_proto == htons(ETH_P_IPV6))
-			protocol = ipv6_hdr(skb)->nexthdr;
-		else
-			protocol = ip_hdr(skb)->protocol;
-
 		dscr->tx_ctrl.checksum_type =
-			protocol == IPPROTO_TCP ? 1 : 0;
-		dscr->tcp_udp_header_offset =
-			skb->transport_header - skb->mac_header;
+		protocol == IPPROTO_TCP ? 1 : 0;
+		dscr->tcp_udp_header_offset = csum_offset;
+
 		wl_debug("%s: offload: offset: %d, protocol: %d\n",
-			 __func__, dscr->tcp_udp_header_offset, protocol);
+				 __func__, csum_offset, protocol);
 	}
 
 	return 0;

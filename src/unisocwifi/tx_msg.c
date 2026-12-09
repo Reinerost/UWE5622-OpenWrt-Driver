@@ -1524,111 +1524,9 @@ void sprdwl_tx_deinit(struct sprdwl_intf *intf)
 	intf->sprdwl_tx = NULL;
 }
 
-static inline unsigned short from32to16(unsigned int x)
-{
-	/* add up 16-bit and 16-bit for 16+c bit */
-	x = (x & 0xffff) + (x >> 16);
-	/* add up carry.. */
-	x = (x & 0xffff) + (x >> 16);
-	return x;
-}
-
-unsigned int do_csum(const unsigned char *buff, int len)
-{
-	int odd;
-	unsigned int result = 0;
-
-	if (len <= 0)
-		goto out;
-	odd = 1 & (unsigned long) buff;
-	if (odd) {
-#ifdef __LITTLE_ENDIAN
-		result += (*buff << 8);
-#else
-		result = *buff;
-#endif
-		len--;
-		buff++;
-	}
-	if (len >= 2) {
-		if (2 & (unsigned long) buff) {
-			result += *(unsigned short *) buff;
-			len -= 2;
-			buff += 2;
-		}
-		if (len >= 4) {
-			const unsigned char *end = buff + ((unsigned)len & ~3);
-			unsigned int carry = 0;
-			do {
-				unsigned int w = *(unsigned int *) buff;
-				buff += 4;
-				result += carry;
-				result += w;
-				carry = (w > result);
-			} while (buff < end);
-			result += carry;
-			result = (result & 0xffff) + (result >> 16);
-		}
-		if (len & 2) {
-			result += *(unsigned short *) buff;
-			buff += 2;
-		}
-	}
-	if (len & 1)
-#ifdef __LITTLE_ENDIAN
-		result += *buff;
-#else
-		result += (*buff << 8);
-#endif
-	result = from32to16(result);
-	if (odd)
-		result = ((result >> 8) & 0xff) | ((result & 0xff) << 8);
-out:
-	return result;
-}
-
 static int is_multicast_mac_addr(const u8 *addr)
 {
 	return ((addr[0] != 0xff) && (0x01 & addr[0]));
-}
-
-static int sprdwl_mc_pkt_checksum(struct sk_buff *skb, struct net_device *ndev)
-{
-	struct udphdr *udphdr;
-	struct tcphdr *tcphdr;
-	struct ipv6hdr *ipv6hdr;
-	__sum16 checksum = 0;
-	unsigned char iphdrlen = 0;
-	struct sprdwl_vif *vif;
-	struct sprdwl_intf *intf;
-
-	vif = netdev_priv(ndev);
-	intf = (struct sprdwl_intf *)vif->priv->hw_priv;
-	ipv6hdr = (struct ipv6hdr *)(skb->data + ETHER_HDR_LEN);
-	iphdrlen = sizeof(*ipv6hdr);
-
-	udphdr = (struct udphdr *)(skb->data + ETHER_HDR_LEN + iphdrlen);
-	tcphdr = (struct tcphdr *)(skb->data + ETHER_HDR_LEN + iphdrlen);
-
-	if (skb->ip_summed == CHECKSUM_PARTIAL) {
-		checksum =
-			(__force __sum16)do_csum(
-			skb->data + ETHER_HDR_LEN + iphdrlen,
-			skb->len - ETHER_HDR_LEN - iphdrlen);
-		if (ipv6hdr->nexthdr == IPPROTO_UDP) {
-			udphdr->check = ~checksum;
-			wl_info("csum:%x,udp check:%x\n",
-				checksum, udphdr->check);
-		} else if (ipv6hdr->nexthdr == IPPROTO_TCP) {
-			tcphdr->check = ~checksum;
-			wl_info("csum:%x,tcp check:%x\n",
-				checksum, tcphdr->check);
-		} else
-			return 1;
-		skb->ip_summed = CHECKSUM_NONE;
-		return 0;
-	}
-	return 1;
 }
 
 static int sprdwl_tx_mc_pkt(struct sk_buff *skb, struct net_device *ndev)
@@ -1647,7 +1545,16 @@ static int sprdwl_tx_mc_pkt(struct sk_buff *skb, struct net_device *ndev)
 		wl_debug("%s,AP mode, multicast bssid: %02x:%02x:%02x:%02x:%02x:%02x\n", __func__,
 			 intf->skb_da[0], intf->skb_da[1], intf->skb_da[2],
 			 intf->skb_da[3], intf->skb_da[4], intf->skb_da[5]);
-		sprdwl_mc_pkt_checksum(skb, ndev);
+		if (skb->ip_summed == CHECKSUM_PARTIAL) {
+			if (skb_checksum_help(skb)) {
+				wl_err("%s: checksum calculation failed\n",
+					   __func__);
+				dev_kfree_skb(skb);
+				ndev->stats.tx_dropped++;
+				return NETDEV_TX_OK;
+			}
+		}
+
 		sprdwl_xmit_data2cmd_wq(skb, ndev);
 		return NETDEV_TX_OK;
 	}
@@ -1716,7 +1623,6 @@ static int sprdwl_tx_filter_ip_pkt(struct sk_buff *skb, struct net_device *ndev)
 	struct udphdr *udphdr;
 	struct iphdr *iphdr = NULL;
 	struct ipv6hdr *ipv6hdr;
-	__sum16 checksum = 0;
 	struct ethhdr *ethhdr = (struct ethhdr *)skb->data;
 	unsigned char iphdrlen = 0;
 	unsigned char lut_index;
@@ -1811,14 +1717,13 @@ static int sprdwl_tx_filter_ip_pkt(struct sk_buff *skb, struct net_device *ndev)
 		}
 
 		if (skb->ip_summed == CHECKSUM_PARTIAL) {
-			checksum =
-				(__force __sum16)do_csum(
-				skb->data + ETHER_HDR_LEN + iphdrlen,
-				skb->len - ETHER_HDR_LEN - iphdrlen);
-			udphdr->check = ~checksum;
-			wl_debug("dhcp,csum:%x,check:%x\n",
-				checksum, udphdr->check);
-			skb->ip_summed = CHECKSUM_NONE;
+			if (skb_checksum_help(skb)) {
+				wl_err("%s: checksum calculation failed\n",
+					   __func__);
+				dev_kfree_skb(skb);
+				ndev->stats.tx_dropped++;
+				return NETDEV_TX_OK;
+			}
 		}
 
 		sprdwl_xmit_data2cmd_wq(skb, ndev);

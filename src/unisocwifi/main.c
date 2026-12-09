@@ -1429,11 +1429,10 @@ static struct sprdwl_vif *sprdwl_register_netdev(struct sprdwl_priv *priv,
 #endif
 	ndev->needed_headroom = priv->skb_head_len;
 	ndev->watchdog_timeo = 2 * HZ;
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 5, 0)
-	ndev->features |= NETIF_F_CSUM_MASK;
-#else
-	ndev->features |= NETIF_F_ALL_CSUM;
-#endif
+
+	/* Hardware supports TCP/UDP checksum offloading only. */
+	ndev->features |= NETIF_F_IP_CSUM | NETIF_F_IPV6_CSUM;
+
 #ifdef RX_NAPI
 	ndev->features |= NETIF_F_GRO;
 #endif

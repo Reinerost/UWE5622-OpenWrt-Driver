@@ -300,12 +300,11 @@ static int sprdwl_start_xmit(struct sk_buff *skb, struct net_device *ndev)
 	ret = sprdwl_send_data(vif, msg, skb, 0);
 #endif /* UWE5621_FTR */
 	if (ret) {
-		wl_ndev_log(L_ERR, ndev, "%s drop msg due to TX Err\n", __func__);
-		/* FIXME as debug sdiom later, here just drop the msg
-		 * wapi temp drop
-		 */
+		wl_ndev_log(L_ERR, ndev,
+					"%s drop msg due to TX Err: %d\n",
+			  __func__, ret);
 		dev_kfree_skb(skb);
-		sprdwl_intf_free_msg_buf(vif->priv, msg);
+		ndev->stats.tx_dropped++;
 		return NETDEV_TX_OK;
 	}
 

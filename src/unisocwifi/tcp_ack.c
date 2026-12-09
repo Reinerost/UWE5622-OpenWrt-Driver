@@ -8,6 +8,7 @@
 #include "sprdwl.h"
 #include "intf_ops.h"
 #include "tcp_ack.h"
+#include "wl_intf.h"
 
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 14, 0)
@@ -18,6 +19,7 @@ static void sprdwl_tcp_ack_timeout(unsigned long data)
 {
 	struct sprdwl_tcp_ack_info *ack_info;
 	struct sprdwl_msg_buf *msg;
+	struct sk_buff *skb;
 	struct sprdwl_tcp_ack_manage *ack_m = NULL;
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 14, 0)
@@ -35,7 +37,10 @@ static void sprdwl_tcp_ack_timeout(unsigned long data)
 		ack_info->drop_cnt = 0;
 		ack_info->in_send_msg = msg;
 		write_sequnlock_bh(&ack_info->seqlock);
-		sprdwl_intf_tx(ack_m->priv, msg);
+		skb = msg->skb;
+		if (sprdwl_intf_tx(ack_m->priv, msg))
+			dev_kfree_skb(skb);
+
 		return;
 	}
 	write_sequnlock_bh(&ack_info->seqlock);
@@ -88,6 +93,7 @@ void sprdwl_tcp_ack_deinit(struct sprdwl_priv *priv)
 		write_seqlock_bh(&ack_m->ack_info[i].seqlock);
 		drop_msg = ack_m->ack_info[i].msgbuf;
 		ack_m->ack_info[i].msgbuf = NULL;
+		ack_m->ack_info[i].in_send_msg = NULL;
 		write_sequnlock_bh(&ack_m->ack_info[i].seqlock);
 
 		if (drop_msg)
@@ -501,10 +507,8 @@ void sprdwl_move_tcpack_msg(struct sprdwl_priv *priv,
 	struct sprdwl_tcp_ack_manage *ack_m = &priv->ack_m;
 	int i = 0;
 
-	if (!atomic_read(&ack_m->enable))
-		return;
-
-	if (msg->len > MAX_TCP_ACK)
+	if (msg->len > MAX_TCP_ACK + sizeof(struct tx_msdu_dscr) +
+		FOUR_BYTES_ALIGN_OFFSET)
 		return;
 
 	for (i = 0; i < SPRDWL_TCP_ACK_NUM; i++) {
@@ -541,6 +545,7 @@ void enable_tcp_ack_delay(char *buf, unsigned char offset)
 			write_seqlock_bh(&ack_m->ack_info[i].seqlock);
 			drop_msg = ack_m->ack_info[i].msgbuf;
 			ack_m->ack_info[i].msgbuf = NULL;
+			ack_m->ack_info[i].in_send_msg = NULL;
 			write_sequnlock_bh(&ack_m->ack_info[i].seqlock);
 
 			if (drop_msg)

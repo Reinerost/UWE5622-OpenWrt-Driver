@@ -723,7 +723,6 @@ int sprdwl_intf_fill_msdu_dscr(struct sprdwl_vif *vif,
 	struct tx_msdu_dscr *dscr;
 	struct sprdwl_intf *dev;
 	u8 lut_index;
-	struct sk_buff *temp_skb;
 	unsigned char dscr_rsvd = 0;
 	struct ethhdr *ethhdr = (struct ethhdr *)skb->data;
 	u8 is_special_data = 0;
@@ -741,28 +740,23 @@ int sprdwl_intf_fill_msdu_dscr(struct sprdwl_vif *vif,
 
 	dev = (struct sprdwl_intf *)(vif->priv->hw_priv);
 	dscr_rsvd = INTF_IS_PCIE ? MSDU_DSCR_RSVD : 0;
-	if (skb_headroom(skb) < (DSCR_LEN + dev->hif_offset +
-		MSG_PTR_LEN + dscr_rsvd)) {
-		temp_skb = skb;
+	if (skb_cow_head(skb, sizeof(struct tx_msdu_dscr) +
+		dev->hif_offset + MSG_PTR_LEN +
+		dscr_rsvd + offset + 5)) {
+		wl_err("%s: failed to expand skb headroom\n", __func__);
+	return -ENOMEM;
+		}
 
-		skb = skb_realloc_headroom(skb, (DSCR_LEN + dev->hif_offset +
-						 MSG_PTR_LEN + dscr_rsvd));
-		kfree_skb(temp_skb);
-		if (skb == NULL) {
-			wl_err("%s:%d failed to unshare skbuff: NULL\n",
-				   __func__, __LINE__);
+		ethhdr = (struct ethhdr *)skb->data;
+		dev->skb_da = skb->data;
+
+		lut_index = sprdwl_find_lut_index(dev, vif);
+	if ((lut_index < 6) && (!sprdwl_is_group(dev->skb_da))) {
+		if ((lut_index < 6) && (!sprdwl_is_group(dev->skb_da))) {
+			wl_err("%s: no station for %pM, lut=%u, ctx=%u\n",
+				   __func__, dev->skb_da, lut_index, vif->ctx_id);
 			return -EPERM;
 		}
-#if defined(MORE_DEBUG)
-		dev->stats.tx_realloc++;
-#endif
-	}
-
-	dev->skb_da = skb->data;
-
-	lut_index = sprdwl_find_lut_index(dev, vif);
-	if ((lut_index < 6) && (!sprdwl_is_group(dev->skb_da))) {
-		//wl_err("%s, %d, sta disconn, no data tx!", __func__, __LINE__);
 		return -EPERM;
 	}
 	skb_push(skb, sizeof(struct tx_msdu_dscr) + offset + dscr_rsvd);

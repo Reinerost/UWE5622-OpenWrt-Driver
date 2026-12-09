@@ -31,6 +31,7 @@
 #include "mm.h"
 #include "intf_ops.h"
 #include "cmdevt.h"
+#include "tcp_ack.h"
 #include "debug.h"
 #include <linux/kthread.h>
 
@@ -1217,6 +1218,8 @@ int sprdwl_tx_msg_func(void *pdev, struct sprdwl_msg_buf *msg)
 #if defined(MORE_DEBUG)
 		intf->stats.tx_dropped++;
 #endif
+		if (msg->msg_type == SPRDWL_TYPE_DATA)
+			sprdwl_move_tcpack_msg(intf->priv, msg);
 		INIT_LIST_HEAD(&msg->list);
 		sprdwl_free_msg_buf(msg, msg->msglist);
 		return -EPERM;
@@ -1241,6 +1244,7 @@ int sprdwl_tx_msg_func(void *pdev, struct sprdwl_msg_buf *msg)
 		qos_index = change_priority_if(intf->priv, &tid, &tos, msg->len);
 		wl_debug("%s qos_index: %d tid: %d, tos:%d\n", __func__, qos_index, tid, tos);
 		if (SPRDWL_AC_MAX == qos_index) {
+			sprdwl_move_tcpack_msg(intf->priv, msg);
 			INIT_LIST_HEAD(&msg->list);
 			sprdwl_free_msg_buf(msg, msg->msglist);
 			return -EPERM;

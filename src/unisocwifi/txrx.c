@@ -45,10 +45,9 @@ int sprdwl_send_data(struct sprdwl_vif *vif, struct sprdwl_msg_buf *msg,
 	struct sprdwl_data_hdr *hdr;
 #endif
 	struct sprdwl_intf *intf;
-	unsigned int plen = cpu_to_le16(skb->len);
+	unsigned int plen = skb->len;
 
 	intf = (struct sprdwl_intf *)vif->priv->hw_priv;
-	buf = skb->data;
 /*TODO temp for MARLIN2*/
 #ifndef UWE5621_FTR
 	skb_push(skb, sizeof(*hdr) + offset);
@@ -58,13 +57,16 @@ int sprdwl_send_data(struct sprdwl_vif *vif, struct sprdwl_msg_buf *msg,
 	hdr->common.ctx_id = vif->ctx_id;
 	hdr->plen = cpu_to_le16(skb->len);
 #else
-	if (sprdwl_intf_fill_msdu_dscr(vif, skb, SPRDWL_TYPE_DATA, offset))
-		return -EPERM;
+	ret = sprdwl_intf_fill_msdu_dscr(vif, skb, SPRDWL_TYPE_DATA, offset);
+	if (ret) {
+		sprdwl_intf_free_msg_buf(vif->priv, msg);
+		return ret;
+	}
 #endif /* UWE5621_FTR */
 #ifdef OTT_UWE
 	skb_push(skb, 3);
 	if ((unsigned long)skb->data & 0x3) {
-		if (!skb_pad(skb, 8)) {
+		if (!__skb_pad(skb, 8, false)) {
 			align_addr = roundup((unsigned long)skb->data, 4);
 			delta = align_addr - (unsigned long)skb->data;
 			memmove((void *)align_addr, skb->data, skb->len);
@@ -72,10 +74,13 @@ int sprdwl_send_data(struct sprdwl_vif *vif, struct sprdwl_msg_buf *msg,
 			skb_put(skb, delta);
 		} else {
 			wl_err("addr not aligned\n");
-			return -1;
+			sprdwl_intf_free_msg_buf(vif->priv, msg);
+			return -ENOMEM;
 		}
 	}
 #endif
+	buf = skb->data + skb->len - plen;
+
 	sprdwl_fill_msg(msg, skb, skb->data, skb->len);
 
 	if (sprdwl_filter_send_tcp_ack(vif->priv, msg, buf, plen))

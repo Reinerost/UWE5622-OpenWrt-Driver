@@ -30,6 +30,7 @@
 #define VERSION_3 (3)
 #define VERSION_4 (4)
 #endif
+#define UWE5622_DRIVER_VERSION "1.1.0"
 
 struct sprdwl_ver {
 	char kernel_ver[8];

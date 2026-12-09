@@ -707,9 +707,9 @@ static int sprdwl_probe(struct platform_device *pdev)
 	strncpy(priv->wl_ver.update, SPRDWL_UPDATE, sizeof(priv->wl_ver.update));
 	strncpy(priv->wl_ver.reserve, SPRDWL_RESERVE, sizeof(priv->wl_ver.reserve));
 	wl_info("Spreadtrum WLAN Version:");
-	wl_info("Kernel:%s,Driver:%s,update:%s,reserved:%s\n",
-			 utsname()->release, SPRDWL_DRIVER_VERSION,
-			 SPRDWL_UPDATE, SPRDWL_RESERVE);
+	wl_info("Kernel:%s,Driver:%s,update:%s,reserved:%s,OpenWrt:%s\n",
+			utsname()->release, SPRDWL_DRIVER_VERSION,
+			SPRDWL_UPDATE, SPRDWL_RESERVE, UWE5622_DRIVER_VERSION);
 
 	if (priv->hw_type == SPRDWL_HW_SDIO) {
 		intf->hif_offset = sizeof(struct sdiohal_puh);
@@ -847,3 +847,4 @@ module_platform_driver(sprdwl_driver);
 MODULE_DESCRIPTION("Spreadtrum Wireless LAN Driver");
 MODULE_AUTHOR("Spreadtrum WCN Division");
 MODULE_LICENSE("GPL");
+MODULE_VERSION(UWE5622_DRIVER_VERSION);

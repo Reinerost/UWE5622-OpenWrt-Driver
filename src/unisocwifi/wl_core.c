@@ -684,6 +684,7 @@ static int sprdwl_probe(struct platform_device *pdev)
 	platform_set_drvdata(pdev, intf);
 	intf->pdev = pdev;
 	sprdwl_dev = &pdev->dev;
+	spin_lock_init(&intf->peer_lock);
 
 	for (i = 0; i < MAX_LUT_NUM; i++)
 		intf->peer_entry[i].ctx_id = 0xff;

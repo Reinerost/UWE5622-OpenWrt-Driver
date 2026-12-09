@@ -153,7 +153,7 @@ struct sprdwl_intf {
 	void *sprdwl_tx;
 	/* Manage rx function */
 	void *sprdwl_rx;
-
+	spinlock_t peer_lock;
 	struct sprdwl_peer_entry peer_entry[MAX_LUT_NUM];
 	unsigned long tx_num[MAX_LUT_NUM];
 	unsigned char *skb_da;

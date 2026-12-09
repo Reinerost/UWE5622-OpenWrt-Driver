@@ -1083,6 +1083,50 @@ sprdwl_cfg80211_change_station(struct wiphy *wiphy,
 	return 0;
 }
 
+static bool sprdwl_peer_is_station(struct sprdwl_peer_entry *peer,
+								   struct sprdwl_vif *vif)
+{
+	return peer->ctx_id == vif->ctx_id &&
+	is_valid_ether_addr(peer->tx.da);
+}
+
+static int
+sprdwl_cfg80211_dump_station(struct wiphy *wiphy,
+							 struct wireless_dev *wdev,
+							 int idx, u8 *mac,
+							 struct station_info *sinfo)
+{
+	struct sprdwl_vif *vif = netdev_priv(wdev->netdev);
+	struct sprdwl_intf *intf = vif->priv->hw_priv;
+	struct sprdwl_peer_entry *peer;
+	int ret = -ENOENT;
+	int i;
+
+	if (vif->mode != SPRDWL_MODE_AP &&
+		vif->mode != SPRDWL_MODE_P2P_GO)
+		return -EOPNOTSUPP;
+
+	spin_lock_bh(&intf->peer_lock);
+
+	for (i = 4; i < MAX_LUT_NUM; i++) {
+		peer = &intf->peer_entry[i];
+
+		if (!sprdwl_peer_is_station(peer, vif))
+			continue;
+
+		if (idx--)
+			continue;
+
+		ether_addr_copy(mac, peer->tx.da);
+		ret = 0;
+		break;
+	}
+
+	spin_unlock_bh(&intf->peer_lock);
+
+	return ret;
+}
+
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 4, 83)
 static int sprdwl_cfg80211_get_station(struct wiphy *wiphy,
 					   struct wireless_dev *wdev, const u8 *mac,
@@ -1092,7 +1136,34 @@ static int sprdwl_cfg80211_get_station(struct wiphy *wiphy,
 	struct sprdwl_vif *vif = netdev_priv(ndev);
 	struct sprdwl_cmd_get_station sta;
 	struct sprdwl_rate_info *rate;
+	struct sprdwl_intf *intf = vif->priv->hw_priv;
+	struct sprdwl_peer_entry *peer;
 	int ret;
+	int i;
+
+	if (vif->mode == SPRDWL_MODE_AP ||
+		vif->mode == SPRDWL_MODE_P2P_GO) {
+		ret = -ENOENT;
+
+		spin_lock_bh(&intf->peer_lock);
+
+		for (i = 4; i < MAX_LUT_NUM; i++) {
+			peer = &intf->peer_entry[i];
+
+			if (!sprdwl_peer_is_station(peer, vif))
+				continue;
+
+			if (!ether_addr_equal(peer->tx.da, mac))
+				continue;
+
+			ret = 0;
+			break;
+		}
+
+		spin_unlock_bh(&intf->peer_lock);
+
+		return ret;
+	}
 
 	sinfo->filled |= BIT(NL80211_STA_INFO_TX_BYTES) |
 			 BIT(NL80211_STA_INFO_TX_PACKETS) |
@@ -3309,6 +3380,7 @@ static struct cfg80211_ops sprdwl_cfg80211_ops = {
 	.del_station = sprdwl_cfg80211_del_station,
 	.change_station = sprdwl_cfg80211_change_station,
 	.get_station = sprdwl_cfg80211_get_station,
+	.dump_station = sprdwl_cfg80211_dump_station,
 	.libertas_set_mesh_channel = sprdwl_cfg80211_set_channel,
 	.scan = sprdwl_cfg80211_scan,
 	.connect = sprdwl_cfg80211_connect,

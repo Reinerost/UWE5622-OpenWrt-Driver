@@ -1649,6 +1649,10 @@ void sprdwl_event_sta_lut(struct sprdwl_vif *vif, u8 *data, u16 len)
 	}
 
 	i = sta_lut->sta_lut_index;
+	if (i >= MAX_LUT_NUM) {
+		wl_err("%s: invalid LUT index %u\n", __func__, i);
+		return;
+	}
 
 	wl_debug("ctx_id:%d,action:%d,lut:%d\n", sta_lut->ctx_id,
 		sta_lut->action, sta_lut->sta_lut_index);
@@ -1661,10 +1665,14 @@ void sprdwl_event_sta_lut(struct sprdwl_vif *vif, u8 *data, u16 len)
 			/*sprdwl_tx_delba(intf, intf->peer_entry + i);*/
 		}
 		peer_entry_delba((void *)intf, i);
+
+		spin_lock_bh(&intf->peer_lock);
 		memset(&intf->peer_entry[i], 0x00,
 			   sizeof(struct sprdwl_peer_entry));
-		intf->peer_entry[i].ctx_id = 0xFF;
+		intf->peer_entry[i].ctx_id = 0xff;
 		intf->tx_num[i] = 0;
+		spin_unlock_bh(&intf->peer_lock);
+
 		sprdwl_dis_flush_txlist(intf, i);
 		break;
 	case UPD_LUT_INDEX:
@@ -1672,19 +1680,21 @@ void sprdwl_event_sta_lut(struct sprdwl_vif *vif, u8 *data, u16 len)
 		sprdwl_dis_flush_txlist(intf, i);
         fallthrough;
 	case ADD_LUT_INDEX:
+		spin_lock_bh(&intf->peer_lock);
 		intf->peer_entry[i].lut_index = i;
 		intf->peer_entry[i].ctx_id = sta_lut->ctx_id;
 		intf->peer_entry[i].ht_enable = sta_lut->is_ht_enable;
 		intf->peer_entry[i].vht_enable = sta_lut->is_vht_enable;
 		intf->peer_entry[i].ba_tx_done_map = 0;
 		intf->tx_num[i] = 0;
+		ether_addr_copy(intf->peer_entry[i].tx.da, sta_lut->ra);
+		spin_unlock_bh(&intf->peer_lock);
 
 		wl_debug("ctx_id%d,action%d,lut%d,%x:%x:%x:%x:%x:%x\n",
-			sta_lut->ctx_id, sta_lut->action,
-			sta_lut->sta_lut_index,
-			sta_lut->ra[0], sta_lut->ra[1], sta_lut->ra[2],
-			sta_lut->ra[3], sta_lut->ra[4], sta_lut->ra[5]);
-		ether_addr_copy(intf->peer_entry[i].tx.da, sta_lut->ra);
+				 sta_lut->ctx_id, sta_lut->action,
+		   sta_lut->sta_lut_index,
+		   sta_lut->ra[0], sta_lut->ra[1], sta_lut->ra[2],
+		   sta_lut->ra[3], sta_lut->ra[4], sta_lut->ra[5]);
 		break;
 	default:
 		break;

@@ -44,7 +44,6 @@ struct sprdwl_msg_buf *sprdwl_get_msg_buf(void *pdev,
 	struct sprdwl_msg_buf *msg = NULL;
 	struct sprdwl_msg_list *list = NULL;
 	struct sprdwl_tx_msg *sprdwl_tx_dev = NULL;
-	struct sprdwl_msg_buf *msg_buf;
 #if defined(MORE_DEBUG)
 	struct timespec tx_begin;
 #endif
@@ -66,22 +65,7 @@ struct sprdwl_msg_buf *sprdwl_get_msg_buf(void *pdev,
 		return NULL;
 	}
 
-	if (type == SPRDWL_TYPE_DATA && atomic_read(&list->ref) > (SPRDWL_TX_QOS_POOL_SIZE * 8 / 10)) {
-		msg_buf = kzalloc(sizeof(*msg_buf), GFP_KERNEL);
-		if (msg_buf) {
-			INIT_LIST_HEAD(&msg_buf->list);
-			spin_lock_bh(&sprdwl_tx_dev->tx_list_qos_pool.freelock);
-			list_add_tail(&msg_buf->list,
-			&sprdwl_tx_dev->tx_list_qos_pool.freelist);
-			spin_unlock_bh(&sprdwl_tx_dev->tx_list_qos_pool.freelock);
-			sprdwl_tx_dev->tx_list_qos_pool.maxnum++;
-			msg = sprdwl_alloc_msg_buf(list);
-		} else {
-			wl_err("%s failed to alloc msg_buf!\n", __func__);
-		}
-	} else {
-		msg = sprdwl_alloc_msg_buf(list);
-	}
+	msg = sprdwl_alloc_msg_buf(list);
 
 	if (msg) {
 #if defined(MORE_DEBUG)

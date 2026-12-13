@@ -2514,7 +2514,7 @@ int sprdwl_xmit_data2cmd(struct sk_buff *skb, struct net_device *ndev)
 		return -ENOMEM;
 	}
 	/*send group in BK to avoid FW hang*/
-	dscr = (struct tx_msdu_dscr *)skb->data;
+	dscr = (struct tx_msdu_dscr *)(skb->data + FLAG_SIZE);
 	if ((vif->mode == SPRDWL_MODE_AP ||
 		 vif->mode == SPRDWL_MODE_P2P_GO) &&
 		 (dscr->sta_lut_index < 6)) {
@@ -2547,9 +2547,9 @@ int sprdwl_xmit_data2cmd_wq(struct sk_buff *skb, struct net_device *ndev)
 	 *dscr:11+flag:5 =16
 	 */
 	skb_push(skb, FLAG_SIZE);
-	memcpy(skb->data, temp_flag, FLAG_SIZE),
+	memcpy(skb->data, temp_flag, FLAG_SIZE);
 	/*send group in BK to avoid FW hang*/
-	dscr = (struct tx_msdu_dscr *)skb->data;
+	dscr = (struct tx_msdu_dscr *)(skb->data + FLAG_SIZE);
 	if ((vif->mode == SPRDWL_MODE_AP ||
 		vif->mode == SPRDWL_MODE_P2P_GO) &&
 		(dscr->sta_lut_index < 6)) {

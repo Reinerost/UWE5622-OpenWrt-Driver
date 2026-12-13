@@ -2475,6 +2475,7 @@ int sprdwl_xmit_data2cmd(struct sk_buff *skb, struct net_device *ndev)
 	u8 *temp_flag = "01234";
 	struct tx_msdu_dscr *dscr;
 	struct sprdwl_cmd *cmd = &g_sprdwl_cmd;
+	int ret;
 
 	if (unlikely(atomic_read(&cmd->refcnt) > 0)) {
 		wl_err("%s, cmd->refcnt = %d, Try later again\n",
@@ -2491,10 +2492,11 @@ int sprdwl_xmit_data2cmd(struct sk_buff *skb, struct net_device *ndev)
 			vif->wps_flag = 1;
 		}
 	}
-	/*fill dscr header first*/
-	if (sprdwl_intf_fill_msdu_dscr(vif, skb, SPRDWL_TYPE_CMD, 0)) {
+	/* Fill descriptor header first */
+	ret = sprdwl_intf_fill_msdu_dscr(vif, skb, SPRDWL_TYPE_CMD, 0);
+	if (ret) {
 		dev_kfree_skb(skb);
-		return -EPERM;
+		return ret;
 	}
 	/*alloc five byte for fw 16 byte need
 	 *dscr:11+flag:5 =16
@@ -2532,11 +2534,13 @@ int sprdwl_xmit_data2cmd_wq(struct sk_buff *skb, struct net_device *ndev)
 	u8 *temp_flag = "01234";
 	struct tx_msdu_dscr *dscr;
 	struct sprdwl_work *misc_work = NULL;
+	int ret;
 
-	/*fill dscr header first*/
-	if (sprdwl_intf_fill_msdu_dscr(vif, skb, SPRDWL_TYPE_CMD, 0)) {
+	/* Fill descriptor header first */
+	ret = sprdwl_intf_fill_msdu_dscr(vif, skb, SPRDWL_TYPE_CMD, 0);
+	if (ret) {
 		dev_kfree_skb(skb);
-		return -EPERM;
+		return ret;
 	}
 	/*alloc five byte for fw 16 byte need
 	 *dscr:11+flag:5 =16

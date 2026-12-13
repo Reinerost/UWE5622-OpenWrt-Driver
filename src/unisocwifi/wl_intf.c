@@ -851,9 +851,10 @@ int sprdwl_intf_fill_msdu_dscr(struct sprdwl_vif *vif,
 		dev->skb_da = skb->data;
 		lut_index = sprdwl_find_lut_index(dev, vif);
 		if ((lut_index < 6) && (!sprdwl_is_group(dev->skb_da))) {
-			wl_err("%s: no station for %pM, lut=%u, ctx=%u\n",
-				   __func__, dev->skb_da, lut_index, vif->ctx_id);
-			return -EPERM;
+			wl_debug_ratelimited("%s: no station for %pM, lut=%u, ctx=%u\n",
+						__func__, dev->skb_da,
+						lut_index, vif->ctx_id);
+			return -ENOENT;
 		}
 	skb_push(skb, sizeof(struct tx_msdu_dscr) + offset + dscr_rsvd);
 	dscr = (struct tx_msdu_dscr *)(skb->data);

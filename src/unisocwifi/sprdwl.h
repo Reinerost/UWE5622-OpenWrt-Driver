@@ -318,11 +318,18 @@ enum sprdwl_debug {
 
 extern int sprdwl_debug_level;
 extern struct device *sprdwl_dev;
+
 #define wl_debug(fmt, args...) \
 	do { \
 		if (sprdwl_debug_level >= L_DBG) { \
 			pr_err("sprdwl:" fmt, ##args); \
 		} \
+	} while (0)
+
+#define wl_debug_ratelimited(fmt, args...) \
+	do { \
+		if (sprdwl_debug_level >= L_DBG) \
+			printk_ratelimited(KERN_DEBUG "sprdwl:" fmt, ##args); \
 	} while (0)
 
 #define wl_err(fmt, args...) \

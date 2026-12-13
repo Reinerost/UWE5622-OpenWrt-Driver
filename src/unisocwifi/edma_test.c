@@ -118,7 +118,7 @@ int do_tx(int channel)
 }
 
 
-#define SPRDWL_SDIO_DEBUG_BUFLEN 128
+#define SPRDWL_SDIO_DEBUG_BUFLEN 512
 static ssize_t pcie_read_info(struct file *file,
 				  char __user *user_buf,
 				  size_t count, loff_t *ppos)

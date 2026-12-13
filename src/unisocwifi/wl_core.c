@@ -304,7 +304,7 @@ count_it:
 		intf->tdls_flow_count_enable = 0;
 }
 
-#define SPRDWL_SDIO_DEBUG_BUFLEN 128
+#define SPRDWL_SDIO_DEBUG_BUFLEN 512
 static ssize_t sprdwl_intf_read_info(struct file *file,
 					 char __user *user_buf,
 					 size_t count, loff_t *ppos)
@@ -336,6 +336,39 @@ static ssize_t sprdwl_intf_read_info(struct file *file,
 			 atomic_read(&tx_msg->flow_ctrl[1].flow),
 			 atomic_read(&tx_msg->flow_ctrl[2].flow),
 			 atomic_read(&tx_msg->flow_ctrl[3].flow));
+
+	if (sdev->priv) {
+		struct sprdwl_priv *priv = sdev->priv;
+
+		len += scnprintf(buf + len, buflen - len,
+						 "debug_level: %d\n"
+						 "fw_ver: %d\n"
+						 "fw_std: 0x%08x\n"
+						 "fw_capa: 0x%08x\n"
+						 "RSSI monitor: %s\n",
+				   sprdwl_debug_level,
+				   priv->fw_ver,
+				   priv->fw_std,
+				   priv->fw_capa,
+				   (priv->fw_capa & SPRDWL_CAPA_RSSI_MONITOR) ?
+				   "supported" : "not supported");
+		len += scnprintf(buf + len, buflen - len,
+						 "API main: drv=%u fw=%u\n",
+				   priv->sync_api.main_drv,
+				   priv->sync_api.main_fw);
+
+		if (priv->sync_api.api_array) {
+			struct api_version_t *api = priv->sync_api.api_array;
+
+			len += scnprintf(buf + len, buflen - len,
+							 "RSSI CMD: drv=%u fw=%u\n"
+							 "RSSI EVENT: drv=%u fw=%u\n",
+					api[WIFI_CMD_RSSI_MONITOR].drv_version,
+					api[WIFI_CMD_RSSI_MONITOR].fw_version,
+					api[WIFI_EVENT_RSSI_MONITOR].drv_version,
+					api[WIFI_EVENT_RSSI_MONITOR].fw_version);
+		}
+	}
 	if (len > buflen)
 		len = buflen;
 

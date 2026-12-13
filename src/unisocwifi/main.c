@@ -226,7 +226,8 @@ static int sprdwl_start_xmit(struct sk_buff *skb, struct net_device *ndev)
 		skb->protocol == cpu_to_be16(ETH_P_PAE) &&
 		eap_temp->type == EAP_PACKET_TYPE &&
 		eap_temp->code == EAP_FAILURE_CODE) {
-		sprdwl_xmit_data2cmd(skb, ndev);
+		if (sprdwl_xmit_data2cmd(skb, ndev))
+			ndev->stats.tx_dropped++;
 		return NETDEV_TX_OK;
 	}
 
@@ -246,8 +247,8 @@ static int sprdwl_start_xmit(struct sk_buff *skb, struct net_device *ndev)
 		wl_info("send %s frame by WIFI_CMD_TX_DATA\n",
 			   skb->protocol == cpu_to_be16(ETH_P_PAE) ?
 			   "802.1X" : "WAI");
-		if (sprdwl_xmit_data2cmd_wq(skb, ndev) == -EAGAIN)
-			return NETDEV_TX_BUSY;
+		if (sprdwl_xmit_data2cmd_wq(skb, ndev))
+			ndev->stats.tx_dropped++;
 		return NETDEV_TX_OK;
 	} else {
 		ret = sprdwl_tx_filter_packet(skb, ndev);

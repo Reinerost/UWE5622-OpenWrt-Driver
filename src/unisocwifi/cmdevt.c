@@ -2480,6 +2480,7 @@ int sprdwl_xmit_data2cmd(struct sk_buff *skb, struct net_device *ndev)
 	if (unlikely(atomic_read(&cmd->refcnt) > 0)) {
 		wl_err("%s, cmd->refcnt = %d, Try later again\n",
 			   __func__, atomic_read(&cmd->refcnt));
+		dev_kfree_skb(skb);
 		return -EAGAIN;
 	}
 

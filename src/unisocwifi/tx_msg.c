@@ -1555,7 +1555,8 @@ static int sprdwl_tx_mc_pkt(struct sk_buff *skb, struct net_device *ndev)
 			}
 		}
 
-		sprdwl_xmit_data2cmd_wq(skb, ndev);
+		if (sprdwl_xmit_data2cmd_wq(skb, ndev))
+			ndev->stats.tx_dropped++;
 		return NETDEV_TX_OK;
 	}
 	return 1;
@@ -1726,7 +1727,8 @@ static int sprdwl_tx_filter_ip_pkt(struct sk_buff *skb, struct net_device *ndev)
 			}
 		}
 
-		sprdwl_xmit_data2cmd_wq(skb, ndev);
+		if (sprdwl_xmit_data2cmd_wq(skb, ndev))
+			ndev->stats.tx_dropped++;
 		return NETDEV_TX_OK;
 	}
 
@@ -1752,7 +1754,8 @@ int sprdwl_tx_filter_packet(struct sk_buff *skb, struct net_device *ndev)
 
 	if (ethhdr->h_proto == htons(ETH_P_ARP)) {
 		wl_debug("incoming ARP packet\n");
-		sprdwl_xmit_data2cmd_wq(skb, ndev);
+		if (sprdwl_xmit_data2cmd_wq(skb, ndev))
+			ndev->stats.tx_dropped++;
 		return NETDEV_TX_OK;
 	}
 	if (ethhdr->h_proto == htons(ETH_P_TDLS))

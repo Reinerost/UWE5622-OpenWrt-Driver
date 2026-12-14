@@ -78,6 +78,7 @@ static int sdiohal_rx_list_parser(struct sdiohal_list_t *data_list,
 	unsigned int node_num, i;
 	int inout = 0, channel = 0;
 	unsigned int parse_len;
+	unsigned int payload_len;
 
 	sdiohal_list_check(data_list, __func__, SDIOHAL_READ);
 
@@ -92,17 +93,24 @@ static int sdiohal_rx_list_parser(struct sdiohal_list_t *data_list,
 			channel = sdiohal_hwtype_to_channel(inout,
 				puh->type, puh->subtype);
 			parse_len += puh->len;
+			payload_len = puh->len;
+
 			if (puh->check_sum)
-				puh->len += 2;
-			if ((channel >= SDIO_CHANNEL_NUM) || (puh->len >
-				(MAX_PAC_SIZE - SDIO_PUB_HEADER_SIZE)) ||
-				(puh->len == 0)) {
-				sdiohal_rx_list_free(mbuf_node, mbuf_node, 1);
-				sdiohal_err("%s skip type[%d]sub[%d]len[%d]\n",
-						__func__, puh->type, puh->subtype,
-						puh->len);
-				continue;
+					payload_len += 2;
+
+			if (channel < 0 ||
+				channel >= SDIO_CHANNEL_NUM ||
+				puh->len == 0 ||
+				payload_len > MAX_PAC_SIZE - SDIO_PUB_HEADER_SIZE ||
+				payload_len > MAX_MBUF_SIZE - SDIO_PUB_HEADER_SIZE) {
+					sdiohal_err("%s skip type[%d]sub[%d]len[%u]\n",
+								__func__, puh->type, puh->subtype,
+								payload_len);
+					sdiohal_rx_list_free(mbuf_node, mbuf_node, 1);
+					continue;
 			}
+
+			puh->len = payload_len;
 			p_data->rx_packer_cnt++;
 			mbuf_node->len = MAX_MBUF_SIZE;
 			sdiohal_data_list_assignment(mbuf_node, puh, channel);
@@ -122,58 +130,87 @@ static int sdiohal_rx_list_parser(struct sdiohal_list_t *data_list,
 }
 
 /* for normal dma */
-static int sdiohal_rx_buf_parser(char *data_buf, int valid_len)
+static int sdiohal_rx_buf_parser(char *data_buf, int valid_len,
+								 unsigned int buf_len)
 {
 	struct sdiohal_data_t *p_data = sdiohal_get_data();
-	struct sdio_puh_t *puh = NULL;
-	struct sdiohal_list_t *data_list = NULL;
+	struct sdio_puh_t *puh;
+	struct sdiohal_list_t *data_list;
 	int inout = 0, channel;
-	unsigned char *p = NULL;
-	unsigned int parse_len;
+	unsigned int parse_len = 0;
+	unsigned int offset = 0;
+	unsigned int payload_len, packet_len;
 
-	puh = (struct sdio_puh_t *)data_buf;
-	for (parse_len = 0; parse_len < valid_len;) {
-		if (puh->eof != 0)
+	if (!data_buf || valid_len < 0)
+		return -EINVAL;
+
+	while (parse_len < valid_len && offset < buf_len) {
+		if (buf_len - offset < sizeof(*puh))
+			return -EINVAL;
+
+		puh = (struct sdio_puh_t *)(data_buf + offset);
+
+		if (puh->eof)
 			break;
 
-		p = (unsigned char *)puh;
-		if (puh->type != 0xF) {
-			channel = sdiohal_hwtype_to_channel(inout,
-				puh->type, puh->subtype);
-			parse_len += puh->len;
-			if (puh->check_sum)
-				puh->len += 2;
-			if ((channel >= SDIO_CHANNEL_NUM) || (puh->len >
-				(MAX_PAC_SIZE - SDIO_PUB_HEADER_SIZE)) ||
-				(puh->len == 0)) {
-				sdiohal_err("%s skip type[%d]sub[%d]len[%d]\n",
-						__func__, puh->type, puh->subtype,
-						puh->len);
-				continue;
-			}
-			p_data->rx_packer_cnt++;
+		payload_len = puh->len;
 
-			data_list = sdiohal_get_rx_mbuf_node(1);
-			if (!data_list)
-				return -ENOMEM;
-			data_list->mbuf_head = data_list->mbuf_tail;
-			data_list->mbuf_head->buf = (unsigned char *)puh;
-			data_list->mbuf_head->len = puh->len;
-			data_list->node_num = 1;
-			p_data->frag_ctl.pagecnt_bias--;
+		if (puh->check_sum)
+			payload_len += 2;
 
-			sdiohal_list_check(data_list, __func__, SDIOHAL_READ);
-			sdiohal_print_list_data(channel, data_list, __func__,
-						SDIOHAL_DATA_LEVEL);
-
-			sdiohal_data_list_assignment(data_list->mbuf_head,
-							 puh, channel);
-			kfree(data_list);
+		if (payload_len > MAX_PAC_SIZE - SDIO_PUB_HEADER_SIZE) {
+			sdiohal_err("%s invalid packet len:%u\n",
+						__func__, payload_len);
+			return -EINVAL;
 		}
-		/* pointer to next packet */
-		p += sizeof(struct sdio_puh_t)
-			+ SDIOHAL_ALIGN_4BYTE(puh->len);
-		puh = (struct sdio_puh_t *)p;
+
+		packet_len = sizeof(*puh) +
+		SDIOHAL_ALIGN_4BYTE(payload_len);
+
+		if (packet_len > buf_len - offset) {
+			sdiohal_err("%s truncated packet\n", __func__);
+			return -EINVAL;
+		}
+
+		offset += packet_len;
+
+		if (puh->type == 0xF)
+			continue;
+
+		parse_len += puh->len;
+
+		channel = sdiohal_hwtype_to_channel(inout,
+											puh->type, puh->subtype);
+
+		if (channel < 0 ||
+			channel >= SDIO_CHANNEL_NUM ||
+			puh->len == 0) {
+			sdiohal_err("%s skip type[%d]sub[%d]len[%d]\n",
+						__func__, puh->type,
+			   puh->subtype, puh->len);
+			continue;
+			}
+
+			puh->len = payload_len;
+		p_data->rx_packer_cnt++;
+
+		data_list = sdiohal_get_rx_mbuf_node(1);
+		if (!data_list)
+			return -ENOMEM;
+
+		data_list->mbuf_head = data_list->mbuf_tail;
+		data_list->mbuf_head->buf = (unsigned char *)puh;
+		data_list->mbuf_head->len = puh->len;
+		data_list->node_num = 1;
+		p_data->frag_ctl.pagecnt_bias--;
+
+		sdiohal_list_check(data_list, __func__, SDIOHAL_READ);
+		sdiohal_print_list_data(channel, data_list, __func__,
+								SDIOHAL_DATA_LEVEL);
+
+		sdiohal_data_list_assignment(data_list->mbuf_head,
+									 puh, channel);
+		kfree(data_list);
 	}
 
 	return 0;
@@ -248,21 +285,19 @@ read_again:
 				goto submit_list;
 			}
 			if (p_data->irq_type == SDIOHAL_RX_POLLING)
-				memset(p_data->dtbs_buf, 0x0,
-					   SDIOHAL_DTBS_BUF_SIZE);
+					memset(p_data->dtbs_buf, 0x0,
+							SDIOHAL_DTBS_BUF_SIZE);
 			ret = sdiohal_adma_pt_read(data_list);
 			if (ret != 0) {
-				sdiohal_err("adma read fail ret:%d\n", ret);
-				rx_dtbs = 0;
-				if (p_data->irq_type != SDIOHAL_RX_POLLING) {
-					sdiohal_rx_list_free(
-							data_list->mbuf_head,
-							data_list->mbuf_tail,
-							data_list->node_num);
+					sdiohal_err("adma read fail ret:%d\n", ret);
+					rx_dtbs = 0;
+
+					sdiohal_rx_list_free(data_list->mbuf_head,
+										data_list->mbuf_tail,
+										data_list->node_num);
 					kfree(data_list);
 					data_list = NULL;
 					goto submit_list;
-				}
 			}
 			rx_dtbs =  *((unsigned int *)(p_data->dtbs_buf
 				   + (SDIOHAL_DTBS_BUF_SIZE - 4)));
@@ -300,15 +335,25 @@ read_again:
 			if (ret != 0) {
 				sdiohal_err("sdio pt read fail ret:%d\n", ret);
 				rx_dtbs = 0;
-				if (p_data->irq_type != SDIOHAL_RX_POLLING)
 					goto submit_list;
 			}
+			if (read_len < 8) {
+				sdiohal_err("%s invalid read len:%d\n",
+							__func__, read_len);
+				rx_dtbs = 0;
+				goto submit_list;
+			}
+
 			rx_dtbs = *((unsigned int *)(rx_buf + (read_len - 4)));
 			valid_len =
-				*((unsigned int *)(rx_buf + (read_len - 8)));
+			*((unsigned int *)(rx_buf + (read_len - 8)));
+
 			sdiohal_debug("%s rx_dtbs:%d,valid len:%d\n",
-					  __func__, rx_dtbs, valid_len);
-			sdiohal_rx_buf_parser(rx_buf, valid_len);
+						  __func__, rx_dtbs, valid_len);
+
+			ret = sdiohal_rx_buf_parser(rx_buf, valid_len, read_len - 8);
+			if (ret)
+				sdiohal_err("%s rx parser failed:%d\n", __func__, ret);
 		}
 
 submit_list:

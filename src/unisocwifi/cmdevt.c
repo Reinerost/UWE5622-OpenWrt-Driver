@@ -593,13 +593,16 @@ int sprdwl_cmd_send_recv(struct sprdwl_priv *priv,
 	tx_msg = (struct sprdwl_tx_msg *)intf->sprdwl_tx;
     
 	ret = sprdwl_api_available_check(priv, msg);
-	if (ret || sprdwl_cmd_lock(cmd)) {
-		sprdwl_intf_free_msg_buf(priv, msg);
+	if (!ret)
+		ret = sprdwl_cmd_lock(cmd);
+
+	if (ret) {
 #if defined(UWE5621_FTR)
 		kfree(msg->tran_data);
 #else
 		dev_kfree_skb(msg->skb);
 #endif
+		sprdwl_intf_free_msg_buf(priv, msg);
 		if (rlen)
 			*rlen = 0;
 		if (ret)
@@ -700,14 +703,15 @@ static int sprdwl_cmd_send_recv_no_wait(struct sprdwl_priv *priv,
 	struct sprdwl_cmd_hdr *hdr;
 	u8 ctx_id;
 
-	if (sprdwl_cmd_lock(cmd)) {
+	ret = sprdwl_cmd_lock(cmd);
+	if (ret) {
 		wl_err("%s, %d, error!\n", __func__, __LINE__);
-		sprdwl_intf_free_msg_buf(priv, msg);
 #if defined(UWE5621_FTR)
 		kfree(msg->tran_data);
 #else
 		dev_kfree_skb(msg->skb);
 #endif
+		sprdwl_intf_free_msg_buf(priv, msg);
 		goto out;
 	}
 #if defined(UWE5621_FTR)

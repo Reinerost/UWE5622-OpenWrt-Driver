@@ -4,6 +4,7 @@
 #include <uapi/linux/in.h>
 #include <linux/moduleparam.h>
 #include <net/tcp.h>
+#include <net/ip.h>
 
 #include "sprdwl.h"
 #include "intf_ops.h"
@@ -101,133 +102,199 @@ void sprdwl_tcp_ack_deinit(struct sprdwl_priv *priv)
 	}
 }
 
-static int sprdwl_tcp_check_quick_ack(unsigned char *buf,
-					  struct sprdwl_tcp_ack_msg *msg)
+static bool sprdwl_tcp_parse_headers(
+	unsigned char *buf, unsigned int plen,
+	struct iphdr **iph, struct tcphdr **tcph,
+	unsigned int *tcp_len)
 {
-	int ip_hdr_len;
-	unsigned char *temp;
-	struct ethhdr *ethhdr;
-	struct iphdr *iphdr;
-	struct tcphdr *tcphdr;
+		struct ethhdr *eth;
+		struct iphdr *ip;
+		struct tcphdr *tcp;
+		unsigned int ip_hdr_len;
+		unsigned int ip_tot_len;
+		unsigned int tcp_hdr_len;
 
-	ethhdr = (struct ethhdr *)buf;
-	if (ethhdr->h_proto != htons(ETH_P_IP))
-		return 0;
-	iphdr = (struct iphdr *)(ethhdr + 1);
-	if (iphdr->version != 4 || iphdr->protocol != IPPROTO_TCP)
-		return 0;
-	ip_hdr_len = iphdr->ihl * 4;
-	temp = (unsigned char *)(iphdr) + ip_hdr_len;
-	tcphdr = (struct tcphdr *)temp;
-	/* TCP_FLAG_ACK */
-	if (!(temp[13] & 0x10))
-		return 0;
+		if (!buf || plen < ETH_HLEN + sizeof(struct iphdr))
+				return false;
 
-	if (temp[13] & 0x8) {
+		eth = (struct ethhdr *)buf;
+
+		if (eth->h_proto != htons(ETH_P_IP))
+				return false;
+
+		ip = (struct iphdr *)(buf + ETH_HLEN);
+
+		if (ip->version != 4 ||
+			ip->protocol != IPPROTO_TCP ||
+			ip->ihl < 5)
+				return false;
+
+		/* Do not process fragmented IPv4 packets. */
+		if (ntohs(ip->frag_off) & (IP_MF | IP_OFFSET))
+				return false;
+
+		ip_hdr_len = ip->ihl * 4;
+		ip_tot_len = ntohs(ip->tot_len);
+
+		if (ip_hdr_len > plen - ETH_HLEN ||
+			ip_tot_len > plen - ETH_HLEN ||
+			ip_tot_len < ip_hdr_len + sizeof(struct tcphdr))
+				return false;
+
+		tcp = (struct tcphdr *)((unsigned char *)ip +
+								ip_hdr_len);
+
+		if (tcp->doff < 5)
+				return false;
+
+		tcp_hdr_len = tcp->doff * 4;
+
+		if (tcp_hdr_len > ip_tot_len - ip_hdr_len)
+				return false;
+
+		*iph = ip;
+		*tcph = tcp;
+		*tcp_len = ip_tot_len - ip_hdr_len;
+
+		return true;
+}
+
+static int sprdwl_tcp_check_quick_ack(
+		unsigned char *buf, unsigned int plen,
+		struct sprdwl_tcp_ack_msg *msg)
+	{
+		struct iphdr *iphdr;
+		struct tcphdr *tcphdr;
+		unsigned int tcp_len;
+
+		if (!sprdwl_tcp_parse_headers(buf, plen,
+										&iphdr, &tcphdr,
+										&tcp_len))
+				return 0;
+
+		if (!tcphdr->ack || !tcphdr->psh)
+				return 0;
+
 		msg->saddr = iphdr->daddr;
 		msg->daddr = iphdr->saddr;
 		msg->source = tcphdr->dest;
 		msg->dest = tcphdr->source;
 		msg->seq = ntohl(tcphdr->seq);
-		return 1;
-	}
 
-	return 0;
+		return 1;
 }
 
-static int is_drop_tcp_ack(struct tcphdr *tcphdr, int tcp_tot_len,
-				unsigned short *win_scale)
+static int is_drop_tcp_ack(struct tcphdr *tcphdr,
+						   int tcp_tot_len,
+						   unsigned short *win_scale)
 {
-	int drop = 1;
-	int len = tcphdr->doff * 4;
-	unsigned char *ptr;
+		int drop = 1;
+		int len = tcphdr->doff * 4;
+		unsigned char *ptr;
 
-	if (tcp_tot_len > len) {
-		drop = 0;
-	} else {
+		if (len < sizeof(struct tcphdr) ||
+			len > tcp_tot_len)
+				return 0;
+
+		/* Do not filter packets carrying TCP payload. */
+		if (tcp_tot_len > len)
+				return 0;
+
 		len -= sizeof(struct tcphdr);
 		ptr = (unsigned char *)(tcphdr + 1);
 
-		while ((len > 0) && drop) {
-			int opcode = *ptr++;
-			int opsize;
-
-			switch (opcode) {
-			case TCPOPT_EOL:
-				break;
-			case TCPOPT_NOP:
-				len--;
-				continue;
-			default:
-				opsize = *ptr++;
-				if (opsize < 2)
-					break;
-				if (opsize > len)
-					break;
+		while (len > 0) {
+				unsigned int opcode = ptr[0];
+				unsigned int opsize;
 
 				switch (opcode) {
-				/* TODO: Add other ignore opt */
-				case TCPOPT_TIMESTAMP:
-					break;
-				case TCPOPT_WINDOW:
-					if (*ptr < 15)
-						*win_scale = (1 << (*ptr));
-					break;
-				default:
-					drop = 2;
-				}
+					case TCPOPT_EOL:
+						return drop;
 
-				ptr += opsize - 2;
-				len -= opsize;
+					case TCPOPT_NOP:
+							ptr++;
+							len--;
+							continue;
+
+					default:
+							if (len < 2)
+								goto invalid;
+
+					opsize = ptr[1];
+
+					if (opsize < 2 || opsize > len)
+							goto invalid;
+
+					switch (opcode) {
+					case TCPOPT_TIMESTAMP:
+							if (opsize != 10)
+									goto invalid;
+							break;
+
+					case TCPOPT_WINDOW:
+							if (opsize != 3)
+									goto invalid;
+
+							if (ptr[2] < 15)
+									*win_scale = 1U << ptr[2];
+							else
+									goto invalid;
+							break;
+
+					default:
+							drop = 2;
+							break;
+					}
+
+					ptr += opsize;
+					len -= opsize;
+					break;
 			}
 		}
-	}
 
-	return drop;
+		return drop;
+
+invalid:
+		*win_scale = 0;
+		return 0;
 }
 
 /* flag:0 for not tcp ack
  *	1 for ack which can be drop
  *	2 for other ack whith more info
  */
-static int sprdwl_tcp_check_ack(unsigned char *buf,
-				struct sprdwl_tcp_ack_msg *msg,
-				unsigned short *win_scale)
-{
-	int ret;
-	int ip_hdr_len;
-	int tcp_tot_len;
-	unsigned char *temp;
-	struct ethhdr *ethhdr;
-	struct iphdr *iphdr;
-	struct tcphdr *tcphdr;
+static int sprdwl_tcp_check_ack(
+		unsigned char *buf, unsigned int plen,
+		struct sprdwl_tcp_ack_msg *msg,
+		unsigned short *win_scale)
+	{
+		struct iphdr *iphdr;
+		struct tcphdr *tcphdr;
+		unsigned int tcp_len;
+		int ret;
 
-	ethhdr = (struct ethhdr *)buf;
-	if (ethhdr->h_proto != htons(ETH_P_IP))
-		return 0;
-	iphdr = (struct iphdr *)(ethhdr + 1);
-	if (iphdr->version != 4 || iphdr->protocol != IPPROTO_TCP)
-		return 0;
-	ip_hdr_len = iphdr->ihl * 4;
-	temp = (unsigned char *)(iphdr) + ip_hdr_len;
-	tcphdr = (struct tcphdr *)temp;
-	/* TCP_FLAG_ACK */
-	if (!(temp[13] & 0x10))
-		return 0;
+		*win_scale = 0;
 
-	tcp_tot_len = ntohs(iphdr->tot_len) - ip_hdr_len;
-	ret = is_drop_tcp_ack(tcphdr, tcp_tot_len, win_scale);
+		if (!sprdwl_tcp_parse_headers(buf, plen,
+										&iphdr, &tcphdr,
+										&tcp_len))
+				return 0;
 
-	if (ret > 0) {
-		msg->saddr = iphdr->saddr;
-		msg->daddr = iphdr->daddr;
-		msg->source = tcphdr->source;
-		msg->dest = tcphdr->dest;
-		msg->seq = ntohl(tcphdr->ack_seq);
-		msg->win = ntohs(tcphdr->window);
-	}
+		if (!tcphdr->ack)
+				return 0;
 
-	return ret;
+		ret = is_drop_tcp_ack(tcphdr, tcp_len, win_scale);
+
+		if (ret > 0) {
+				msg->saddr = iphdr->saddr;
+				msg->daddr = iphdr->daddr;
+				msg->source = tcphdr->source;
+				msg->dest = tcphdr->dest;
+				msg->seq = ntohl(tcphdr->ack_seq);
+				msg->win = ntohs(tcphdr->window);
+		}
+
+		return ret;
 }
 
 /* return val: -1 for not match, others for match */
@@ -416,7 +483,7 @@ void sprdwl_filter_rx_tcp_ack(struct sprdwl_priv *priv,
 		return;
 
 	if ((plen > MAX_TCP_ACK) ||
-		!sprdwl_tcp_check_quick_ack(buf, &ack_msg))
+		!sprdwl_tcp_check_quick_ack(buf, plen, &ack_msg))
 		return;
 
 	index = sprdwl_tcp_ack_match(ack_m, &ack_msg);
@@ -450,7 +517,7 @@ int sprdwl_filter_send_tcp_ack(struct sprdwl_priv *priv,
 		return 0;
 
 	sprdwl_tcp_ack_update(ack_m);
-	drop = sprdwl_tcp_check_ack(buf, &ack_msg, &win_scale);
+	drop = sprdwl_tcp_check_ack(buf, plen, &ack_msg, &win_scale);
 	if (!drop && (0 == win_scale))
 		return 0;
 

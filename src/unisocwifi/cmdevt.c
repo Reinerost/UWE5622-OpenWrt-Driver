@@ -2690,7 +2690,8 @@ static int handle_rsp_status_err(u8 cmd_id, s8 status)
 }
 
 /* retrun the msg length or 0 */
-unsigned short sprdwl_rx_rsp_process(struct sprdwl_priv *priv, u8 *msg)
+unsigned short sprdwl_rx_rsp_process(struct sprdwl_priv *priv, u8 *msg,
+									 unsigned int len)
 {
 	u16 plen;
 	void *data;
@@ -2700,6 +2701,12 @@ unsigned short sprdwl_rx_rsp_process(struct sprdwl_priv *priv, u8 *msg)
 
 	if (unlikely(!cmd->init_ok)) {
 		wl_info("%s cmd coming too early, drop it\n", __func__);
+		return 0;
+	}
+
+	if (!msg || len < sizeof(*hdr)) {
+		wl_err("%s invalid CMD_RSP length: %u\n",
+			   __func__, len);
 		return 0;
 	}
 
@@ -2714,10 +2721,12 @@ unsigned short sprdwl_rx_rsp_process(struct sprdwl_priv *priv, u8 *msg)
 	if (hdr->common.ctx_id >= STAP_MODE_COEXI_NUM ||
 #endif
 		hdr->cmd_id > WIFI_CMD_MAX ||
+		plen < sizeof(*hdr) ||
+		plen > len ||
 		plen > 2048) {
-		wl_err("%s wrong CMD_RSP: ctx_id:%d;cmd_id:%d\n",
+		wl_err("%s wrong CMD_RSP: ctx_id:%d;cmd_id:%d;plen:%u;len:%u\n",
 			   __func__, hdr->common.ctx_id,
-			   hdr->cmd_id);
+		 hdr->cmd_id, plen, len);
 		return 0;
 	}
 	if (atomic_inc_return(&cmd->refcnt) >= SPRDWL_CMD_EXIT_VAL) {
@@ -3509,13 +3518,29 @@ static const char *evt2str(u8 evt)
 #undef E2S
 
 /* retrun the msg length or 0 */
-unsigned short sprdwl_rx_event_process(struct sprdwl_priv *priv, u8 *msg)
+unsigned short sprdwl_rx_event_process(struct sprdwl_priv *priv, u8 *msg,
+									   unsigned int rx_len)
 {
-	struct sprdwl_cmd_hdr *hdr = (struct sprdwl_cmd_hdr *)msg;
+	struct sprdwl_cmd_hdr *hdr;
 	struct sprdwl_vif *vif;
 	u8 ctx_id;
 	u16 len, plen;
 	u8 *data;
+
+	if (!msg || rx_len < sizeof(*hdr)) {
+		wl_err("%s invalid EVENT length: %u\n",
+			   __func__, rx_len);
+		return 0;
+	}
+
+	hdr = (struct sprdwl_cmd_hdr *)msg;
+	plen = SPRDWL_GET_LE16(hdr->plen);
+
+	if (plen < sizeof(*hdr) || plen > rx_len) {
+		wl_err("%s invalid EVENT: id:%d;plen:%u;rx_len:%u\n",
+			   __func__, hdr->cmd_id, plen, rx_len);
+		return 0;
+	}
 
 	ctx_id = hdr->common.ctx_id;
 	/*TODO ctx_id range*/
@@ -3541,7 +3566,7 @@ unsigned short sprdwl_rx_event_process(struct sprdwl_priv *priv, u8 *msg)
 		evt2str(hdr->cmd_id), plen);
 
 	wl_hex_dump(L_DBG, "EVENT: ", DUMP_PREFIX_OFFSET, 16, 1,
-				 (u8 *)hdr, hdr->plen, 0);
+							(u8 *)hdr, plen, 0);
 
 	len = plen - sizeof(*hdr);
 	vif = ctx_id_to_vif(priv, ctx_id);

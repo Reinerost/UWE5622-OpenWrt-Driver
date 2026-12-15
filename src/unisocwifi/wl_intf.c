@@ -1062,6 +1062,46 @@ static int sprdwl_rx_common_push(int chn, struct mbuf_t **head, struct mbuf_t **
 	return ret;
 }
 
+unsigned int sprdwl_rx_payload_len(struct sprdwl_intf *intf,
+								   const void *buf, int len)
+{
+	unsigned int payload_len;
+
+	if (!buf || len <= 0)
+		return 0;
+
+	if (intf->priv->hw_type == SPRDWL_HW_SDIO) {
+		const struct sdiohal_puh *puh = buf;
+
+		if (sprdwcn_bus_get_rx_mode() == 1) {
+			if (len < sizeof(*puh))
+				return 0;
+
+			if (puh->len > len - sizeof(*puh))
+				return 0;
+		} else {
+			if (puh->len > len)
+				return 0;
+		}
+
+		payload_len = puh->len;
+
+		if (puh->check_sum) {
+			if (payload_len < 2)
+				return 0;
+
+			payload_len -= 2;
+		}
+	} else {
+		if (len < intf->hif_offset)
+			return 0;
+
+		payload_len = len - intf->hif_offset;
+	}
+
+	return payload_len;
+}
+
 inline void *sprdwl_get_rx_data(struct sprdwl_intf *intf,
 				void *pos, void **data,
 				void **tran_data, int *len, int offset)
@@ -1075,7 +1115,7 @@ inline void *sprdwl_get_rx_data(struct sprdwl_intf *intf,
 	}
 
 	*tran_data = mbuf->buf;
-	*data = (*tran_data) + offset;
+	*data = *tran_data ? *tran_data + offset : NULL;
 	*len = mbuf->len;
 	mbuf->buf = NULL;
 
@@ -1086,6 +1126,11 @@ inline void sprdwl_free_rx_data(struct sprdwl_intf *intf,
 				int chn, void *head, void *tail, int num)
 {
 	int len = 0, ret = 0;
+
+	if (!head || !tail || num <= 0) {
+			wl_err("%s: invalid RX buffer list\n", __func__);
+			return;
+	}
 
 	/* We should refill mbuf in pcie mode */
 	if (intf->priv->hw_type == SPRDWL_HW_PCIE) {
@@ -1135,17 +1180,37 @@ static void sprdwl_count_rx_tp(struct sprdwl_rx_if *rx_if, int num)
 	}
 }
 
-static int check_msdu_early(struct sprdwl_intf *intf, struct mbuf_t *mbuf)
+static int check_msdu_early(struct sprdwl_intf *intf,
+							struct mbuf_t *mbuf)
 {
-	struct rx_msdu_desc *msdu_desc =
-		(struct rx_msdu_desc *)(mbuf->buf + intf->hif_offset);
+	struct rx_msdu_desc *msdu_desc;
+	unsigned int payload_len;
 
-	if (mbuf->len < msdu_desc->msdu_len ||
+	if (!mbuf)
+		return -EINVAL;
+
+	payload_len = sprdwl_rx_payload_len(intf,
+										mbuf->buf,
+									 mbuf->len);
+
+	if (payload_len < sizeof(*msdu_desc))
+		return -EINVAL;
+
+	msdu_desc = (struct rx_msdu_desc *)
+	(mbuf->buf + intf->hif_offset);
+
+	if (msdu_desc->msdu_offset < sizeof(*msdu_desc) ||
+		msdu_desc->msdu_offset > payload_len ||
+		msdu_desc->msdu_len >
+		payload_len - msdu_desc->msdu_offset ||
 		msdu_desc->msdu_len > 1600) {
-		wl_err("%s, %d, %d, %d\n", __func__, __LINE__, mbuf->len, msdu_desc->msdu_len);
-		return -1;
-	}
-	return 0;
+		wl_err("%s: invalid MSDU: len:%u offset:%u payload:%u\n",
+			   __func__, msdu_desc->msdu_len,
+		 msdu_desc->msdu_offset, payload_len);
+		return -EINVAL;
+		}
+
+		return 0;
 }
 
 static int intf_rx_handle(int chn, struct mbuf_t *head,
@@ -1167,15 +1232,27 @@ static int intf_rx_handle(int chn, struct mbuf_t *head,
 		unsigned int i = 0;
 		struct mbuf_t *mbuf = NULL;
 
-		mbuf = head;
-		for (i = num; i > 0; i--) {
+	mbuf = head;
+	for (i = num; i > 0 && mbuf; i--) {
+			unsigned int payload_len;
+
+			payload_len = sprdwl_rx_payload_len(intf,
+												mbuf->buf,
+												mbuf->len);
+
+			if (!payload_len) {
+					mbuf = mbuf->next;
+					continue;
+		}
+
 			sprdwl_sdio_process_credit(intf,
-				(void *)(mbuf->buf + intf->hif_offset));
+								   mbuf->buf + intf->hif_offset, payload_len);
+
 			if (intf->priv->hw_type == SPRDWL_HW_USB &&
-				chn == USB_RX_DATA_PORT &&
-				check_msdu_early(intf, mbuf)) {
-				sprdwcn_bus_push_list(chn, head, tail, num);
-				return 0;
+					chn == USB_RX_DATA_PORT &&
+					check_msdu_early(intf, mbuf)) {
+					sprdwcn_bus_push_list(chn, head, tail, num);
+					return 0;
 			}
 
 			mbuf = mbuf->next;

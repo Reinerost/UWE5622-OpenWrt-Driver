@@ -50,5 +50,6 @@ struct wakeup_trace {
 void trace_info_init(void);
 void trace_info_deinit(void);
 void trace_deauth_reason(int mode, u16 reason_code, int dirction);
-void trace_rx_wakeup(struct wakeup_trace *tracer, void *data, void *rdata);
+void trace_rx_wakeup(struct wakeup_trace *tracer, void *data,
+					 unsigned int len);
 #endif

@@ -214,13 +214,31 @@ static inline int msdu_total_len(struct rx_msdu_desc *msdu_desc)
 	return msdu_desc->msdu_offset + msdu_desc->msdu_len;
 }
 
+static inline bool msdu_len_valid(const struct rx_msdu_desc *desc,
+								  unsigned int len)
+{
+	if (!desc || len < sizeof(*desc))
+		return false;
+
+	if (desc->msdu_offset < sizeof(*desc) ||
+		desc->msdu_offset > len)
+		return false;
+
+	if (desc->msdu_len > len - desc->msdu_offset)
+		return false;
+
+	return true;
+}
+
 #ifdef RX_HW_CSUM
-unsigned short get_sdio_data_csum(void *entry, void *data);
+unsigned short get_sdio_data_csum(void *entry, void *data,
+								  unsigned int payload_len);
 unsigned short get_pcie_data_csum(void *entry, void *data);
 int fill_skb_csum(struct sk_buff *skb, unsigned short csum);
 #else
 static inline unsigned short
-get_sdio_data_csum(void *entry, void *data)
+get_sdio_data_csum(void *entry, void *data,
+				   unsigned int payload_len)
 {
 	return 0;
 }
@@ -258,7 +276,7 @@ static inline bool seqno_geq(unsigned short seq1, unsigned short seq2)
 void sprdwl_rx_process(struct sprdwl_rx_if *rx_if, struct sk_buff *pskb);
 void sprdwl_rx_send_cmd(struct sprdwl_intf *intf, void *data, int len,
 			unsigned char id, unsigned char ctx_id);
-int sprdwl_pkt_log_save(struct sprdwl_intf *intf, void *data);
+int sprdwl_pkt_log_save(void *data, unsigned int len);
 void sprdwl_rx_napi_init(struct net_device *ndev, struct sprdwl_intf *intf);
 int sprdwl_rx_init(struct sprdwl_intf *intf);
 int sprdwl_rx_deinit(struct sprdwl_intf *intf);

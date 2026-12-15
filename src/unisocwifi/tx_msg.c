@@ -1026,7 +1026,8 @@ void sprdwl_flush_all_txlist(struct sprdwl_tx_msg *sprdwl_tx_dev)
 	sprdwl_flush_data_txlist(sprdwl_tx_dev);
 }
 
-int sprdwl_sdio_process_credit(void *pdev, void *data)
+int sprdwl_sdio_process_credit(void *pdev, void *data,
+							   unsigned int len)
 {
 	int ret = 0, i;
 	unsigned char *flow;
@@ -1038,6 +1039,8 @@ int sprdwl_sdio_process_credit(void *pdev, void *data)
 
 	intf = (struct sprdwl_intf *)pdev;
 	tx_msg = (struct sprdwl_tx_msg *)intf->sprdwl_tx;
+	if (!data || len < sizeof(*common))
+		return -EINVAL;
 	common = (struct sprdwl_common_hdr *)data;
 
 	if (common->type == SPRDWL_TYPE_DATA_SPECIAL) {
@@ -1047,19 +1050,34 @@ int sprdwl_sdio_process_credit(void *pdev, void *data)
 			return -2;
 		}
 
+		if (len < sizeof(struct rx_msdu_desc))
+				return -EINVAL;
+
 		flow = data + offset;
 		goto out;
 	}
 
 	if (common->type == SPRDWL_TYPE_EVENT) {
-		struct sprdwl_cmd_hdr *cmd;
+			struct sprdwl_cmd_hdr *cmd;
+			unsigned int plen;
 
-		cmd = (struct sprdwl_cmd_hdr *)data;
-		if (cmd->cmd_id == WIFI_EVENT_SDIO_FLOWCON) {
-			flow = cmd->paydata;
-			ret = -1;
-			goto out;
-		}
+			if (len < sizeof(*cmd))
+					return -EINVAL;
+
+			cmd = (struct sprdwl_cmd_hdr *)data;
+			plen = SPRDWL_GET_LE16(cmd->plen);
+
+			if (plen < sizeof(*cmd) || plen > len)
+					return -EINVAL;
+
+			if (cmd->cmd_id == WIFI_EVENT_SDIO_FLOWCON) {
+					if (plen < sizeof(*cmd) + 4)
+							return -EINVAL;
+
+					flow = cmd->paydata;
+					ret = -1;
+					goto out;
+			}
 	}
 	return 0;
 

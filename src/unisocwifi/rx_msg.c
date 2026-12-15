@@ -37,63 +37,99 @@ static bool mh_ipv6_ext_hdr(unsigned char nexthdr)
 
 static int ipv6_csum(void *data, __wsum csum)
 {
-	int ret = 0;
-	struct rx_msdu_desc *msdu_desc = (struct rx_msdu_desc *)data;
-	struct ethhdr *eth = (struct ethhdr *)(data + msdu_desc->msdu_offset);
-	struct ipv6hdr *ip6h = NULL;
-	struct ipv6_opt_hdr *hp = NULL;
-	unsigned short dataoff = ETH_HLEN;
-	unsigned short nexthdr = 0;
+		struct rx_msdu_desc *msdu_desc = data;
+		struct ethhdr *eth;
+		struct ipv6hdr *ip6h;
+		struct ipv6_opt_hdr *hp;
+		unsigned char *frame;
+		unsigned int frame_len;
+		unsigned int dataoff;
+		unsigned int ext_len;
+		unsigned char nexthdr;
 
-	wl_debug("%s: eth_type: 0x%x\n", __func__, eth->h_proto);
+		frame_len = msdu_desc->msdu_len;
 
-	if (eth->h_proto == cpu_to_be16(ETH_P_IPV6)) {
-		data += msdu_desc->msdu_offset;
-		ip6h = data + dataoff;
+		if (frame_len < ETH_HLEN)
+				return -EINVAL;
+
+		frame = (unsigned char *)data + msdu_desc->msdu_offset;
+		eth = (struct ethhdr *)frame;
+
+		if (eth->h_proto != htons(ETH_P_IPV6))
+				return 0;
+
+		dataoff = ETH_HLEN;
+
+		if (frame_len - dataoff < sizeof(*ip6h))
+				return -EINVAL;
+
+		ip6h = (struct ipv6hdr *)(frame + dataoff);
 		nexthdr = ip6h->nexthdr;
 		dataoff += sizeof(*ip6h);
 
-		while (mh_ipv6_ext_hdr(nexthdr))  {
-			wl_debug("%s: nexthdr: %d\n", __func__, nexthdr);
-			hp = (struct ipv6_opt_hdr *)(data + dataoff);
-			dataoff += ipv6_optlen(hp);
-			nexthdr = hp->nexthdr;
-		}
+		while (mh_ipv6_ext_hdr(nexthdr)) {
+				if (frame_len - dataoff < sizeof(*hp))
+						return -EINVAL;
 
-		wl_debug("%s: nexthdr: %d, dataoff: %d, len: %d\n",
-			 __func__, nexthdr, dataoff,
-			 (msdu_desc->msdu_len - dataoff));
+				hp = (struct ipv6_opt_hdr *)(frame + dataoff);
+				ext_len = ipv6_optlen(hp);
+
+				if (ext_len > frame_len - dataoff)
+						return -EINVAL;
+
+				nexthdr = hp->nexthdr;
+				dataoff += ext_len;
+			}
 
 		if (!csum_ipv6_magic(&ip6h->saddr, &ip6h->daddr,
-					 (msdu_desc->msdu_len - dataoff),
-					 nexthdr, csum)) {
-			ret = 1;
-		} else {
-			ret = -1;
-		}
+							frame_len - dataoff,
+							nexthdr, csum))
+				return 1;
 
-		wl_debug("%s: ret: %d\n", __func__, ret);
-	}
-
-	return ret;
+		return -1;
 }
 
-unsigned short get_sdio_data_csum(void *entry, void *data)
+unsigned short get_sdio_data_csum(void *entry, void *data,
+								  unsigned int payload_len)
 {
-	unsigned short csum = 0;
-	struct sdiohal_puh *puh = (struct sdiohal_puh *)data;
-	struct rx_msdu_desc *msdu_desc =
-			(struct rx_msdu_desc *)(data + sizeof(*puh));
-	unsigned int csum_offset = msdu_total_len(msdu_desc) + sizeof(*puh);
-	struct sprdwl_intf *intf = (struct sprdwl_intf *)entry;
+		struct sprdwl_intf *intf = entry;
+		struct sdiohal_puh *puh;
+		struct rx_msdu_desc *msdu_desc;
+		unsigned int csum_offset;
+		unsigned short csum = 0;
 
-	wl_debug("%s: check_sum: %d\n", __func__, puh->check_sum);
-	if ((intf->priv->hw_type == SPRDWL_HW_SDIO) && puh->check_sum) {
-		memcpy(&csum, (void *)(data + csum_offset), sizeof(csum));
+		if (!intf || !intf->priv || !data)
+				return 0;
+
+		if (intf->priv->hw_type != SPRDWL_HW_SDIO)
+				return 0;
+
+		puh = (struct sdiohal_puh *)data;
+
+		if (!puh->check_sum)
+				return 0;
+
+		if (puh->len < sizeof(csum) ||
+			payload_len != puh->len - sizeof(csum))
+				return 0;
+
+		msdu_desc = (struct rx_msdu_desc *)
+				(data + sizeof(*puh));
+
+		if (!msdu_len_valid(msdu_desc, payload_len))
+				return 0;
+
+		csum_offset = msdu_total_len(msdu_desc);
+
+		if (csum_offset != payload_len)
+				return 0;
+
+		memcpy(&csum, data + sizeof(*puh) + csum_offset,
+				sizeof(csum));
+
 		wl_debug("%s: csum: 0x%x\n", __func__, csum);
-	}
 
-	return csum;
+		return csum;
 }
 
 unsigned short get_pcie_data_csum(void *entry, void *data)
@@ -216,6 +252,7 @@ static void sprdwl_rx_work_queue(struct work_struct *work)
 	struct sprdwl_intf *intf;
 	void *pos = NULL, *data = NULL, *tran_data = NULL;
 	int len = 0, num = 0;
+	unsigned int payload_len;
 	/*struct sprdwl_vif *vif;
 	struct sprdwl_cmd_hdr *hdr;*/
 
@@ -233,25 +270,35 @@ static void sprdwl_rx_work_queue(struct work_struct *work)
 			goto next;
 
 		pos = msg->tran_data;
+		if (!pos) {
+				wl_err("%s: missing RX buffer\n", __func__);
+				goto next;
+		}
+
 		for (num = msg->len; num > 0; num--) {
-			pos = sprdwl_get_rx_data(intf, pos, &data, &tran_data,
-						 &len, intf->hif_offset);
+				pos = sprdwl_get_rx_data(intf, pos, &data,
+										&tran_data, &len,
+										intf->hif_offset);
 
-			wl_debug("%s: rx type:%d, num = %d\n",
-				__func__, SPRDWL_HEAD_GET_TYPE(data), num);
+				if (!data)
+						goto free_data;
 
-			/* len in mbuf_t just means buffer len in ADMA,
-			 * so need to get data len in sdiohal_puh
-			 */
-			if (sprdwl_debug_level >= L_DBG) {
-				int print_len =
-					((struct sdiohal_puh *)tran_data)->len;
+				payload_len = sprdwl_rx_payload_len(intf,
+												tran_data, len);
 
-				if (print_len > 100)
-					print_len = 100;
-				sprdwl_hex_dump("rx data",
-						(unsigned char *)data,
-						print_len);
+				if (!payload_len)
+						goto free_data;
+
+				wl_debug("%s: rx type:%d, num = %d\n",
+						__func__, SPRDWL_HEAD_GET_TYPE(data), num);
+
+				if (sprdwl_debug_level >= L_DBG) {
+						unsigned int print_len =
+								min_t(unsigned int, payload_len, 100);
+
+						sprdwl_hex_dump("rx data",
+										(unsigned char *)data,
+										print_len);
 			}
 #if 0
 			/* to check is the rsp_cnt from CP2
@@ -289,8 +336,8 @@ static void sprdwl_rx_work_queue(struct work_struct *work)
 			sprdwl_put_vif(vif);
 #endif
 			if (unlikely(priv->wakeup_tracer.resume_flag))
-				trace_rx_wakeup(&priv->wakeup_tracer, data,
-						tran_data + intf->hif_offset);
+					trace_rx_wakeup(&priv->wakeup_tracer, data,
+									payload_len);
 
 			switch (SPRDWL_HEAD_GET_TYPE(data)) {
 			case SPRDWL_TYPE_DATA:
@@ -304,28 +351,36 @@ static void sprdwl_rx_work_queue(struct work_struct *work)
 									  len);
 				}
 #else
-				if (msg->len > SPRDWL_MAX_DATA_RXLEN)
-					wl_err("err rx data too long:%d > %d\n",
-						   len, SPRDWL_MAX_DATA_RXLEN);
+				if (payload_len > SPRDWL_MAX_DATA_RXLEN) {
+					wl_err("err rx data too long:%u > %d\n",
+						payload_len, SPRDWL_MAX_DATA_RXLEN);
+					break;
+				}
+
 				sprdwl_rx_data_process(priv, data);
 #endif /* FPGA_LOOPBACK_TEST */
 				break;
 			case SPRDWL_TYPE_CMD:
-				if (msg->len > SPRDWL_MAX_CMD_RXLEN)
-					wl_err("err rx cmd too long:%d > %d\n",
-						   len, SPRDWL_MAX_CMD_RXLEN);
-				sprdwl_rx_rsp_process(priv, data);
+				if (payload_len > SPRDWL_MAX_CMD_RXLEN) {
+					wl_err("err rx cmd too long:%u > %d\n",
+						   payload_len, SPRDWL_MAX_CMD_RXLEN);
+					break;
+				}
+
+				sprdwl_rx_rsp_process(priv, data, payload_len);
 				break;
 			case SPRDWL_TYPE_PKT_LOG:
-				if (sprdwl_pkt_log_save(intf, data) == 1)
-					wl_err("%s: pkt log file open or create	failed!\n",
-							__func__);
+				if (sprdwl_pkt_log_save(data, payload_len))
+					wl_err("%s: invalid packet log\n", __func__);
 				break;
 			case SPRDWL_TYPE_EVENT:
-				if (msg->len > SPRDWL_MAX_CMD_RXLEN)
-					wl_err("err rx event too long:%d > %d\n",
-						   len, SPRDWL_MAX_CMD_RXLEN);
-				sprdwl_rx_event_process(priv, data);
+				if (payload_len > SPRDWL_MAX_CMD_RXLEN) {
+					wl_err("err rx event too long:%u > %d\n",
+						   payload_len, SPRDWL_MAX_CMD_RXLEN);
+					break;
+				}
+
+				sprdwl_rx_event_process(priv, data, payload_len);
 				break;
 			case SPRDWL_TYPE_DATA_SPECIAL:
 				debug_ts_leave(RX_SDIO_PORT);
@@ -357,7 +412,7 @@ static void sprdwl_rx_work_queue(struct work_struct *work)
 					   SPRDWL_HEAD_GET_TYPE(data));
 				break;
 			}
-
+	free_data:
 			/* Marlin3 should release buffer by ourself */
 			if (tran_data)
 				sprdwl_free_data(tran_data, msg->buffer_type);
@@ -375,83 +430,40 @@ next:
 	}
 }
 
-/*
- * data_len:length of data recv by driver once time
- * pkt_len:length of one type of packet in data
- * pkt_line_num:line num in pkt log file
- */
-int sprdwl_pkt_log_save(struct sprdwl_intf *intf, void *data)
+/* Validate firmware packet log records and dump them at debug level. */
+int sprdwl_pkt_log_save(void *data, unsigned int len)
 {
-	int i, j, temp, data_len, pkt_line_num,
-		temp_pkt_line_num, pkt_len, m = 0;
-#ifdef setfs
-	mm_segment_t fs;
-#endif
-	/*for pkt log space key and enter key*/
-	char temp_space, temp_enter;
-	/*for pkt log txt line number and write pkt log into file*/
-	char temphdr[6], tempdata[3];
+	const struct sprdwl_pktlog_hdr *hdr = data;
+	unsigned char *pos;
+	unsigned int plen, remaining, data_len;
 
-	intf->pfile = filp_open(
-					"storage/sdcard0/Download/sprdwl_pkt_log.txt",
-					O_CREAT | O_RDWR, 0);
-	if (IS_ERR(intf->pfile)) {
-		wl_err("file create/open fail %s, %d\n", __func__, __LINE__);
-		return 1;
+	if (!data || len < sizeof(*hdr))
+			return -EINVAL;
+
+	plen = le16_to_cpu(hdr->plen);
+
+	if (plen < sizeof(*hdr) || plen > len)
+			return -EINVAL;
+
+	pos = (unsigned char *)data + sizeof(*hdr);
+	remaining = plen - sizeof(*hdr);
+
+	while (remaining) {
+			if (remaining < 4)
+					return -EINVAL;
+
+			data_len = pos[2] + 4;
+
+			if (data_len > remaining)
+					return -EINVAL;
+
+			if (sprdwl_debug_level >= L_DBG)
+					sprdwl_hex_dump("fw pkt log", pos, data_len);
+
+			pos += data_len;
+			remaining -= data_len;
 	}
-#ifdef setfs
-	fs = get_fs();
-	set_fs(KERNEL_DS);
-#endif
-	pkt_len = ((struct sprdwl_pktlog_hdr *)(data))->plen;
-	data += sizeof(struct sprdwl_pktlog_hdr);
-	while (m < pkt_len) {
-		data_len = *((unsigned char *)(data + 2)) + 4;
-		m += data_len;
-		temp_space = ' ';
-		temp_enter = '\n';
-		temp_pkt_line_num = 0;
-		pkt_line_num = 0;
-		for (j = 0; j < 6; j++) {
-		     temphdr[j] = '0';
-		}
-		kernel_write(intf->pfile, temphdr, 6, &intf->lp);
-		kernel_write(intf->pfile, &temp_space, 1, &intf->lp);
-		memset(tempdata, 0x00, 2);
-		for (i = 0; i < data_len; i++) {
-				sprintf(tempdata, "%02x",
-						*(unsigned char *)data);
-				kernel_write(intf->pfile, tempdata,
-						  2, &intf->lp);
-				memset(tempdata, 0x00, 2);
-				if ((i != 0) && ((i + 1)%16 == 0)) {
-					if (i < (data_len - 1)) {
-						kernel_write(intf->pfile, &temp_enter,
-								  sizeof(temp_enter), &intf->lp);
-						pkt_line_num += 16;
-						temp_pkt_line_num = pkt_line_num;
-						for (j = 0; j < 6; j++) {
-							temp = (temp_pkt_line_num >> (j*4)) & 0xf;
-							temphdr[5 - j] = (temp < 10) ? (temp + '0') : (temp - 10 + 'a');
-						}
-						kernel_write(intf->pfile, temphdr,
-								  6, &intf->lp);
-						kernel_write(intf->pfile, &temp_space,
-								  1, &intf->lp);
-					}
-				} else {
-					kernel_write(intf->pfile, &temp_space,
-							  sizeof(temp_space), &intf->lp);
-				}
-				data++;
-		}
-		kernel_write(intf->pfile, &temp_enter, sizeof(temp_enter), &intf->lp);
-		memset(temphdr, 0x00, 6);
-	}
-	filp_close(intf->pfile, NULL);
-#ifdef setfs
-	set_fs(fs);
-#endif
+
 	return 0;
 }
 
@@ -464,7 +476,8 @@ static int sprdwl_netdev_poll_rx(struct napi_struct *napi, int budget)
 	struct sprdwl_intf *intf;
 	void *pos = NULL, *data = NULL, *tran_data = NULL;
 	int len = 0, num = 0;
-	int print_len;
+	unsigned int payload_len;
+	unsigned int print_len;
 
 	int quota = budget;
 	int done;
@@ -481,27 +494,34 @@ static int sprdwl_netdev_poll_rx(struct napi_struct *napi, int budget)
 			goto next;
 
 		pos = msg->tran_data;
+		if (!pos) {
+			wl_err("%s: missing RX buffer\n", __func__);
+			goto next;
+		}
 		for (num = msg->len; num > 0; num--) {
 			pos = sprdwl_get_rx_data(intf, pos, &data, &tran_data,
 						 &len, intf->hif_offset);
 
-			wl_info("%s: rx type:%d\n",
-				__func__, SPRDWL_HEAD_GET_TYPE(data));
+			if (!data)
+					goto free;
 
-			/* len in mbuf_t just means buffer len in ADMA,
-			 * so need to get data len in sdiohal_puh
-			 */
-			if (((struct sdiohal_puh *)tran_data)->len > 100)
-				print_len = 100;
-			else
-				print_len = ((struct sdiohal_puh *)
-						 tran_data)->len;
-			sprdwl_hex_dump("rx data",
-					(unsigned char *)data, print_len);
+			payload_len = sprdwl_rx_payload_len(intf, tran_data, len);
 
-			if (sprdwl_sdio_process_credit(intf, data))
-				goto free;
+			if (!payload_len)
+					goto free;
 
+			wl_debug("%s: rx type:%d\n",
+					 __func__, SPRDWL_HEAD_GET_TYPE(data));
+
+			if (sprdwl_debug_level >= L_DBG) {
+					print_len = min_t(unsigned int, payload_len, 100);
+
+					sprdwl_hex_dump("rx data",
+									(unsigned char *)data, print_len);
+			}
+
+			if (sprdwl_sdio_process_credit(intf, data, payload_len))
+					goto free;
 			switch (SPRDWL_HEAD_GET_TYPE(data)) {
 			case SPRDWL_TYPE_DATA_SPECIAL:
 				if (msg->len > SPRDWL_MAX_DATA_RXLEN)
@@ -629,7 +649,6 @@ int sprdwl_rx_init(struct sprdwl_intf *intf)
 
 	sprdwl_reorder_init(&rx_if->ba_entry);
 
-	intf->lp = 0;
 	intf->sprdwl_rx = (void *)rx_if;
 	rx_if->intf = intf;
 

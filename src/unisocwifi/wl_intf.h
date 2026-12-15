@@ -258,6 +258,8 @@ int sprdwl_intf_fill_msdu_dscr(struct sprdwl_vif *vif,
 			       u8 offset);
 int sprdwl_tx_free_pcie_data(struct sprdwl_intf *dev, unsigned char *data,
 			     unsigned short len);
+unsigned int sprdwl_rx_payload_len(struct sprdwl_intf *intf,
+								   const void *buf, int len);
 void *sprdwl_get_rx_data(struct sprdwl_intf *intf, void *pos, void **data,
 			 void **tran_data, int *len, int offset);
 void sprdwl_free_rx_data(struct sprdwl_intf *intf,

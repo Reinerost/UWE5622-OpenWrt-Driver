@@ -42,9 +42,11 @@ void trace_deauth_reason(int mode, u16 reason_code, int dirction)
 {
 	struct deauth_info *dinfo;
 
-	if (reason_code > MAX_DEAUTH_REASON) {
-		wl_info("deauth reason:%d not record\n", reason_code);
-		return;
+	if (mode < 0 || mode >= SPRDWL_MODE_MAX ||
+		reason_code >= MAX_DEAUTH_REASON) {
+			wl_info("invalid deauth mode:%d reason:%u\n",
+					mode, reason_code);
+			return;
 	}
 
 	dinfo = &deauth.deauth_mode[mode];
@@ -63,15 +65,22 @@ void trace_deauth_reason(int mode, u16 reason_code, int dirction)
 	schedule_work(&deauth_worker);
 }
 
-static void trace_rx_icmp6_wake(struct wakeup_trace *tracer, void *data)
+static void trace_rx_icmp6_wake(struct wakeup_trace *tracer,
+								void *data, unsigned int len)
 {
 	void *iphdr_addr;
 	struct ipv6hdr *ipv6_hdr;
 	struct icmp6hdr *icmp6_hdr;
 
+	if (len < sizeof(struct ethhdr) + sizeof(*ipv6_hdr))
+			return;
+
 	iphdr_addr = data + sizeof(struct ethhdr);
 	ipv6_hdr = iphdr_addr;
 	if (ipv6_hdr->nexthdr == IPPROTO_ICMPV6) {
+		if (len < sizeof(struct ethhdr) +
+				sizeof(*ipv6_hdr) + sizeof(*icmp6_hdr))
+			return;
 		tracer->pkt_type_dtl.icmp6_pkt_cnt++;
 
 		icmp6_hdr = (struct icmp6hdr *)(iphdr_addr + sizeof(*ipv6_hdr));
@@ -94,11 +103,15 @@ static void trace_rx_icmp6_wake(struct wakeup_trace *tracer, void *data)
 	}
 }
 
-static void trace_rx_data_wake(struct wakeup_trace *tracer, void *data)
+static void trace_rx_data_wake(struct wakeup_trace *tracer,
+							   void *data, unsigned int len)
 {
 	void *iphdr_addr = data;
 	struct ethhdr *ether_hdr = data;
 	struct iphdr *ipv4_hdr;
+
+	if (!data || len < sizeof(*ether_hdr))
+		return;
 
 	if (is_broadcast_ether_addr(ether_hdr->h_dest)) {
 		tracer->rx_data_dtl.rx_brdcst_cnt++;
@@ -109,7 +122,7 @@ static void trace_rx_data_wake(struct wakeup_trace *tracer, void *data)
 			break;
 		case ETH_P_IPV6:
 			tracer->rx_data_dtl.rx_mc_dtl.ipv6_mc_cnt++;
-			trace_rx_icmp6_wake(tracer, ether_hdr);
+			trace_rx_icmp6_wake(tracer, ether_hdr, len);
 			break;
 		default:
 			tracer->rx_data_dtl.rx_mc_dtl.other_mc_cnt++;
@@ -121,13 +134,15 @@ static void trace_rx_data_wake(struct wakeup_trace *tracer, void *data)
 		iphdr_addr += sizeof(*ether_hdr);
 		switch (ntohs(ether_hdr->h_proto)) {
 		case ETH_P_IP:
+			if (len < sizeof(*ether_hdr) + sizeof(*ipv4_hdr))
+			break;
 			ipv4_hdr = iphdr_addr;
 			if (ipv4_hdr->protocol == IPPROTO_ICMP)
 				tracer->pkt_type_dtl.icmp_pkt_cnt++;
 			break;
 
 		case ETH_P_IPV6:
-			trace_rx_icmp6_wake(tracer, ether_hdr);
+			trace_rx_icmp6_wake(tracer, ether_hdr, len);
 			break;
 		default:
 			wl_info("recv proto = 0x%x\n",
@@ -137,10 +152,14 @@ static void trace_rx_data_wake(struct wakeup_trace *tracer, void *data)
 	}
 }
 
-void trace_rx_wakeup(struct wakeup_trace *tracer, void *data, void *rdata)
+void trace_rx_wakeup(struct wakeup_trace *tracer, void *data,
+					 unsigned int len)
 {
 	int type;
 	struct rx_msdu_desc *msdu;
+
+	if (!data || !len)
+		return;
 
 	if (!SPRD_HEAD_GET_RESUME_BIT(data))
 		return;
@@ -160,13 +179,25 @@ void trace_rx_wakeup(struct wakeup_trace *tracer, void *data, void *rdata)
 		break;
 
 	case SPRDWL_TYPE_DATA_SPECIAL:
-		tracer->total_rx_data_wake++;
+			tracer->total_rx_data_wake++;
 
-		msdu = (struct rx_msdu_desc *)rdata;
-		trace_rx_data_wake(tracer, rdata + msdu->msdu_offset);
-		wl_info("wake up by data (%d times)\n",
-			tracer->total_rx_data_wake);
-		break;
+			if (len < sizeof(*msdu))
+					break;
+
+			msdu = (struct rx_msdu_desc *)data;
+
+			if (msdu->msdu_offset < sizeof(*msdu) ||
+				msdu->msdu_offset > len ||
+				msdu->msdu_len > len - msdu->msdu_offset)
+					break;
+
+			trace_rx_data_wake(tracer,
+							data + msdu->msdu_offset,
+							msdu->msdu_len);
+
+			wl_info("wake up by data (%d times)\n",
+					tracer->total_rx_data_wake);
+			break;
 
 	case SPRDWL_TYPE_PKT_LOG:
 		tracer->total_local_wake++;

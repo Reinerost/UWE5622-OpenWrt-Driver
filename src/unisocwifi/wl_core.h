@@ -185,9 +185,7 @@ struct sprdwl_intf {
 #ifdef UNISOC_WIFI_PS
 	struct completion suspend_completed;
 #endif
-	/*for pkt log function*/
-	loff_t lp;
-	struct file *pfile;
+
 	/*for suspend resume time count*/
 	unsigned long sleep_time;
 

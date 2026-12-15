@@ -6,6 +6,7 @@
 #define MAX_DEFRAG_NUM 3
 
 struct rx_defrag_desc {
+	unsigned char ctx_id;
 	unsigned char sta_lut_index;
 	unsigned char tid;
 	unsigned char frag_num;

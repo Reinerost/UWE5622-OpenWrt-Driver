@@ -656,6 +656,7 @@ int sprdwl_rx_init(struct sprdwl_intf *intf)
 
 err_rx_mm:
 	sprdwl_mm_deinit(&rx_if->mm_entry, intf);
+	sprdwl_defrag_deinit(&rx_if->defrag_entry);
 err_rx_defrag:
 #ifdef SPLIT_STACK
 	destroy_workqueue(rx_if->rx_net_workq);

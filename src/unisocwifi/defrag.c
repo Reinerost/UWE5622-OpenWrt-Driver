@@ -20,33 +20,35 @@
 
 static struct rx_defrag_node
 *find_defrag_node(struct sprdwl_rx_defrag_entry *defrag_entry,
-		  struct rx_msdu_desc *msdu_desc)
+                  struct rx_msdu_desc *msdu_desc)
 {
-	struct rx_defrag_node *node = NULL, *pos_node = NULL;
+        struct rx_defrag_node *node;
 
-	list_for_each_entry(pos_node, &defrag_entry->list, list) {
-		if ((pos_node->desc.sta_lut_index ==
-			 msdu_desc->sta_lut_index) &&
-			(pos_node->desc.tid == msdu_desc->tid)) {
-			if ((pos_node->desc.seq_num == msdu_desc->seq_num) &&
-				((pos_node->last_frag_num + 1) ==
-				 msdu_desc->frag_num)) {
-				/* Node alive & fragment avail */
-				pos_node->last_frag_num = msdu_desc->frag_num;
-				wl_debug("%s: last_frag_num: %d\n",
-					 __func__, pos_node->last_frag_num);
-				node = pos_node;
-			}
-			break;
-		}
-	}
+        list_for_each_entry(node, &defrag_entry->list, list) {
+                if (skb_queue_empty(&node->skb_list))
+                        continue;
 
-	return node;
+                if (node->desc.ctx_id != msdu_desc->ctx_id ||
+                    node->desc.sta_lut_index != msdu_desc->sta_lut_index ||
+                    node->desc.tid != msdu_desc->tid)
+                        continue;
+
+                if (node->desc.seq_num == msdu_desc->seq_num &&
+                    node->last_frag_num + 1 == msdu_desc->frag_num) {
+                        node->last_frag_num = msdu_desc->frag_num;
+                        return node;
+                }
+
+                break;
+        }
+
+        return NULL;
 }
 
 static inline void __init_first_frag_node(struct rx_defrag_node *node,
 					  struct rx_msdu_desc *msdu_desc)
 {
+	node->desc.ctx_id = msdu_desc->ctx_id;
 	node->desc.sta_lut_index = msdu_desc->sta_lut_index;
 	node->desc.tid = msdu_desc->tid;
 	node->desc.frag_num = msdu_desc->frag_num;
@@ -65,51 +67,50 @@ static inline void __init_first_frag_node(struct rx_defrag_node *node,
 
 static struct rx_defrag_node
 *init_first_defrag_node(struct sprdwl_rx_defrag_entry *defrag_entry,
-			  struct rx_msdu_desc *msdu_desc)
+                        struct rx_msdu_desc *msdu_desc)
 {
-	struct rx_defrag_node *node = NULL, *pos_node = NULL;
-	bool ret = true;
+        struct rx_defrag_node *node = NULL;
+        struct rx_defrag_node *pos_node;
+        struct rx_defrag_node *empty_node = NULL;
 
-	/* Check whether this entry alive or this fragment avail */
-	list_for_each_entry(pos_node, &defrag_entry->list, list) {
-		if ((pos_node->desc.sta_lut_index ==
-			 msdu_desc->sta_lut_index) &&
-			(pos_node->desc.tid == msdu_desc->tid)) {
-			if (!seqno_leq(msdu_desc->seq_num,
-					   pos_node->desc.seq_num)) {
-				/* Replace this entry */
-				wl_err("%s: fragment replace: %d, %d\n",
-					   __func__, msdu_desc->seq_num,
-					   pos_node->desc.seq_num);
-				node = pos_node;
-			} else {
-				/* fragment not avail */
-				wl_err("%s: fragment not avail: %d, %d\n",
-					   __func__, msdu_desc->seq_num,
-					   pos_node->desc.seq_num);
-				ret = false;
-			}
-			break;
-		}
-	}
+        if (list_empty(&defrag_entry->list))
+                return NULL;
 
-	if (ret) {
-		if (!node) {
-			/* Get the empty or oldest entry
-			 * HW just maintain three fragLUTs
-			 * just kick out oldest entry (Should it happen?)
-			 */
-			node = list_entry(defrag_entry->list.prev,
-					  struct rx_defrag_node, list);
-		}
-		__init_first_frag_node(node, msdu_desc);
+        list_for_each_entry(pos_node, &defrag_entry->list, list) {
+                if (skb_queue_empty(&pos_node->skb_list)) {
+                        if (!empty_node)
+                                empty_node = pos_node;
+                        continue;
+                }
 
-		/* Move this node to head */
-		if (defrag_entry->list.next != &node->list)
-			list_move(&node->list, &defrag_entry->list);
-	}
+                if (pos_node->desc.ctx_id != msdu_desc->ctx_id ||
+                    pos_node->desc.sta_lut_index != msdu_desc->sta_lut_index ||
+                    pos_node->desc.tid != msdu_desc->tid)
+                        continue;
 
-	return node;
+                if (seqno_leq(msdu_desc->seq_num,
+                             pos_node->desc.seq_num)) {
+                        wl_debug("%s: fragment not avail: %d, %d\n",
+                                 __func__, msdu_desc->seq_num,
+                                 pos_node->desc.seq_num);
+                        return NULL;
+                }
+
+                node = pos_node;
+                break;
+        }
+
+        if (!node)
+                node = empty_node;
+
+        if (!node)
+                node = list_last_entry(&defrag_entry->list,
+                                       struct rx_defrag_node, list);
+
+        __init_first_frag_node(node, msdu_desc);
+        list_move(&node->list, &defrag_entry->list);
+
+        return node;
 }
 
 static struct rx_defrag_node
@@ -133,122 +134,216 @@ static struct rx_defrag_node
 	return node;
 }
 
+static bool defrag_frag_valid(struct sk_buff *skb)
+{
+		struct rx_msdu_desc *desc;
+		unsigned int hdr_len;
+
+		if (!skb || skb->len || skb_is_nonlinear(skb))
+				return false;
+
+		desc = (struct rx_msdu_desc *)skb->data;
+
+		if (!msdu_len_valid(desc, skb_tailroom(skb)))
+				return false;
+
+		hdr_len = desc->snap_hdr_present ? ETH_HLEN : 2 * ETH_ALEN;
+
+		return desc->msdu_len >= hdr_len;
+}
+
 static struct sk_buff
 *defrag_single_data_process(struct sprdwl_rx_defrag_entry *defrag_entry,
-				struct sk_buff *pskb)
+							struct sk_buff *pskb)
 {
-	struct rx_defrag_node *node = NULL;
-	struct rx_msdu_desc *msdu_desc = (struct rx_msdu_desc *)pskb->data;
-	unsigned short offset = 0, frag_len = 0, frag_offset = 0;
-	struct sk_buff *skb = NULL, *pos_skb = NULL;
+	struct rx_defrag_node *node;
+	struct rx_msdu_desc *msdu_desc;
+	struct rx_msdu_desc *first_desc;
+	struct sk_buff *skb = NULL;
+	struct sk_buff *pos_skb;
+	struct sk_buff *first_skb;
+	unsigned int offset;
+	unsigned int frag_len;
+	unsigned int frag_offset;
+	unsigned int hdr_len;
+	unsigned int total_len;
+	unsigned int max_len;
+	unsigned int first_offset;
+
+	if (!defrag_frag_valid(pskb))
+		goto drop;
+
+	msdu_desc = (struct rx_msdu_desc *)pskb->data;
 
 	node = get_defrag_node(defrag_entry, msdu_desc);
-	if (node) {
-		skb_queue_tail(&node->skb_list, pskb);
-		if (msdu_desc->snap_hdr_present)
-			frag_len = msdu_desc->msdu_len - ETH_HLEN;
-		else
-			frag_len = msdu_desc->msdu_len - 2*ETH_ALEN;
-		node->msdu_len += frag_len;
+	if (!node)
+		goto drop;
 
-		wl_debug("%s: more_frag_bit: %d, node msdu_len: %d\n",
-			 __func__, msdu_desc->more_frag_bit, node->msdu_len);
-		if (!msdu_desc->more_frag_bit) {
-			skb = skb_dequeue(&node->skb_list);
-			msdu_desc = (struct rx_msdu_desc *)skb->data;
-			offset = msdu_total_len(msdu_desc);
-			msdu_desc->msdu_len =
-				node->msdu_len - msdu_desc->msdu_offset;
+	hdr_len = msdu_desc->snap_hdr_present ?
+	ETH_HLEN : 2 * ETH_ALEN;
 
-			pos_skb = dev_alloc_skb(node->msdu_len);
-			if (unlikely(!pos_skb)) {
-				/* Free all skbs */
-				wl_err("%s: expand skb fail\n", __func__);
-				skb_queue_purge(&node->skb_list);
-				dev_kfree_skb(skb);
-				skb = NULL;
-				goto exit;
-			}
+	frag_len = msdu_desc->msdu_len - hdr_len;
 
-			memcpy(pos_skb->data, skb->data, offset);
-			dev_kfree_skb(skb);
-			skb = pos_skb;
+	first_skb = skb_peek(&node->skb_list);
+	if (!first_skb)
+		first_skb = pskb;
 
-			while ((pos_skb = skb_dequeue(&node->skb_list))) {
-				msdu_desc =
-					(struct rx_msdu_desc *)pos_skb->data;
-				if (msdu_desc->snap_hdr_present) {
-					frag_len = msdu_desc->msdu_len -
-							ETH_HLEN;
-					frag_offset = msdu_desc->msdu_offset +
-							ETH_HLEN;
-				} else {
-					frag_len = msdu_desc->msdu_len -
-							2*ETH_ALEN;
-					frag_offset = msdu_desc->msdu_offset +
-							2*ETH_ALEN;
-				}
+	if (!defrag_frag_valid(first_skb))
+		goto abort_frag;
 
-				wl_debug("%s: frag_len: %d, frag_offset: %d\n",
-					 __func__, frag_len, frag_offset);
-				memcpy((skb->data + offset),
-					   (pos_skb->data + frag_offset), frag_len);
-				offset += frag_len;
+	first_desc = (struct rx_msdu_desc *)first_skb->data;
+	first_offset = first_desc->msdu_offset;
+	max_len = first_offset + U16_MAX;
 
-				dev_kfree_skb(pos_skb);
-			}
+	if (node->msdu_len > max_len ||
+		frag_len > max_len - node->msdu_len)
+		goto abort_frag;
 
-			fill_skb_csum(skb, 0);
-			skb->next = NULL;
-exit:
-			/* Move this entry to tail */
-			if (!list_is_last(&node->list, &defrag_entry->list))
-				list_move_tail(&node->list,
-						   &defrag_entry->list);
-		}
-	} else {
-		dev_kfree_skb(pskb);
+	node->msdu_len += frag_len;
+	skb_queue_tail(&node->skb_list, pskb);
+
+	if (msdu_desc->more_frag_bit)
+		return NULL;
+
+	total_len = node->msdu_len;
+
+	skb = dev_alloc_skb(total_len);
+	if (!skb)
+		goto abort_queue;
+
+	pos_skb = skb_dequeue(&node->skb_list);
+	if (!pos_skb)
+		goto abort_queue;
+
+	if (!defrag_frag_valid(pos_skb))
+		goto abort_copy;
+
+	msdu_desc = (struct rx_msdu_desc *)pos_skb->data;
+	offset = msdu_total_len(msdu_desc);
+
+	if (offset > total_len ||
+		offset > skb_tailroom(skb))
+		goto abort_copy;
+
+	memcpy(skb->data, pos_skb->data, offset);
+	dev_kfree_skb(pos_skb);
+
+	while ((pos_skb = skb_dequeue(&node->skb_list))) {
+		if (!defrag_frag_valid(pos_skb))
+			goto abort_copy;
+
+		msdu_desc = (struct rx_msdu_desc *)pos_skb->data;
+
+		hdr_len = msdu_desc->snap_hdr_present ?
+		ETH_HLEN : 2 * ETH_ALEN;
+
+		frag_len = msdu_desc->msdu_len - hdr_len;
+		frag_offset = msdu_desc->msdu_offset + hdr_len;
+
+		if (frag_offset > skb_tailroom(pos_skb) ||
+			frag_len > skb_tailroom(pos_skb) - frag_offset)
+			goto abort_copy;
+
+		if (offset > total_len ||
+			frag_len > total_len - offset)
+			goto abort_copy;
+
+		if (offset > skb_tailroom(skb) ||
+			frag_len > skb_tailroom(skb) - offset)
+			goto abort_copy;
+
+		memcpy(skb->data + offset,
+			   pos_skb->data + frag_offset,
+		 frag_len);
+
+		offset += frag_len;
+		dev_kfree_skb(pos_skb);
 	}
 
+	if (offset != total_len ||
+		total_len < first_offset ||
+		total_len - first_offset > U16_MAX)
+		goto abort_queue;
+
+	msdu_desc = (struct rx_msdu_desc *)skb->data;
+	msdu_desc->msdu_len = total_len - first_offset;
+
+	fill_skb_csum(skb, 0);
+	skb->next = NULL;
+
+	goto exit;
+
+	abort_copy:
+	dev_kfree_skb(pos_skb);
+	goto abort_queue;
+
+	abort_frag:
+	dev_kfree_skb(pskb);
+
+	abort_queue:
+	wl_debug("%s: fragment reassembly failed\n", __func__);
+
+	skb_queue_purge(&node->skb_list);
+
+	if (skb)
+		dev_kfree_skb(skb);
+
+	skb = NULL;
+
+	exit:
+	node->msdu_len = 0;
+
+	if (!list_is_last(&node->list, &defrag_entry->list))
+		list_move_tail(&node->list, &defrag_entry->list);
+
 	return skb;
+
+	drop:
+	dev_kfree_skb(pskb);
+	return NULL;
 }
 
 struct sk_buff
 *defrag_data_process(struct sprdwl_rx_defrag_entry *defrag_entry,
-			 struct sk_buff *pskb)
+					 struct sk_buff *pskb)
 {
-	struct rx_msdu_desc *msdu_desc = (struct rx_msdu_desc *)pskb->data;
-	struct sk_buff *skb = NULL;
+		struct rx_msdu_desc *msdu_desc;
 
-	if (!msdu_desc->frag_num && !msdu_desc->more_frag_bit)
-		skb = pskb;
-	else
-		skb = defrag_single_data_process(defrag_entry, pskb);
+		if (!defrag_frag_valid(pskb)) {
+				dev_kfree_skb(pskb);
+				return NULL;
+		}
 
-	return skb;
+		msdu_desc = (struct rx_msdu_desc *)pskb->data;
+
+		if (!msdu_desc->frag_num && !msdu_desc->more_frag_bit)
+				return pskb;
+
+		return defrag_single_data_process(defrag_entry, pskb);
 }
 
 int sprdwl_defrag_init(struct sprdwl_rx_defrag_entry *defrag_entry)
 {
-	int i = 0;
-	struct rx_defrag_node *node = NULL;
-	int ret = 0;
+		struct rx_defrag_node *node;
+		int i;
 
-	INIT_LIST_HEAD(&defrag_entry->list);
+		INIT_LIST_HEAD(&defrag_entry->list);
 
-	for (i = 0; i < MAX_DEFRAG_NUM; i++) {
-		node = kzalloc(sizeof(*node), GFP_KERNEL);
-		if (likely(node)) {
+		for (i = 0; i < MAX_DEFRAG_NUM; i++) {
+				node = kzalloc(sizeof(*node), GFP_KERNEL);
+				if (!node) {
+						wl_err("%s: fail to alloc rx_defrag_node\n",
+								__func__);
+
+						sprdwl_defrag_deinit(defrag_entry);
+						return -ENOMEM;
+				}
+
 			skb_queue_head_init(&node->skb_list);
 			list_add(&node->list, &defrag_entry->list);
-		} else {
-			wl_err("%s: fail to alloc rx_defrag_node\n", __func__);
-			ret = -ENOMEM;
-			break;
 		}
-	}
 
-	return ret;
+		return 0;
 }
 
 void sprdwl_defrag_deinit(struct sprdwl_rx_defrag_entry *defrag_entry)

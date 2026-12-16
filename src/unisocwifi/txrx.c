@@ -173,91 +173,112 @@ void sprdwl_rx_send_cmd_process(struct sprdwl_priv *priv, void *data, int len,
 void sprdwl_rx_skb_process(struct sprdwl_priv *priv, struct sk_buff *skb)
 {
 	struct sprdwl_vif *vif = NULL;
-	struct net_device *ndev = NULL;
-	struct rx_msdu_desc *msdu_desc = NULL;
-	struct sk_buff *tx_skb = NULL;
-	struct sprdwl_intf *intf;
+	struct net_device *ndev;
+	struct rx_msdu_desc *msdu_desc;
+	struct sk_buff *tx_skb;
+	struct sprdwl_intf *intf = NULL;
 	struct ethhdr *eth;
-
-	intf = (struct sprdwl_intf *)priv->hw_priv;
+	bool ap_mode;
 
 	if (unlikely(!priv)) {
-		wl_err("%s priv not init.\n", __func__);
+		wl_err("%s: priv not initialized\n", __func__);
 		goto err;
 	}
 
+	intf = priv->hw_priv;
+	if (unlikely(!intf))
+		goto err;
+
+	if (unlikely(!skb || skb->len || skb_is_nonlinear(skb)))
+		goto err;
+
+	if (unlikely(skb_tailroom(skb) < sizeof(*msdu_desc)))
+		goto err;
+
 	msdu_desc = (struct rx_msdu_desc *)skb->data;
-	if (msdu_desc->ctx_id >= SPRDWL_MAC_INDEX_MAX) {
-		wl_err("%s [ctx_id %d]RX err\n", __func__, msdu_desc->ctx_id);
+
+	if (unlikely(!msdu_len_valid(msdu_desc, skb_tailroom(skb)))) {
+		wl_err("%s: invalid MSDU descriptor\n", __func__);
+		goto err;
+	}
+
+	if (unlikely(msdu_desc->msdu_len < ETH_HLEN)) {
+		wl_err("%s: Ethernet frame too short\n", __func__);
+		goto err;
+	}
+
+	if (unlikely(msdu_desc->ctx_id >= SPRDWL_MAC_INDEX_MAX)) {
+		wl_err("%s: invalid ctx_id %u\n",
+			   __func__, msdu_desc->ctx_id);
 		goto err;
 	}
 
 	vif = ctx_id_to_vif(priv, msdu_desc->ctx_id);
 	if (!vif) {
-		wl_err("%s cannot get vif, ctx_id: %d\n",
+		wl_err("%s: cannot get vif, ctx_id %u\n",
 			   __func__, msdu_desc->ctx_id);
 		goto err;
 	}
 
-	/* Sanity check for bug 846454 */
-	if (vif->ndev == NULL) {
-		wl_err("%s ndev is NULL, ctx_id = %d\n",
+	ndev = vif->ndev;
+	if (unlikely(!ndev)) {
+		wl_err("%s: ndev is NULL, ctx_id %u\n",
 			   __func__, msdu_desc->ctx_id);
-		BUG_ON(1);
+		goto err;
 	}
 
-	ndev = vif->ndev;
 	skb_reserve(skb, msdu_desc->msdu_offset);
 	skb_put(skb, msdu_desc->msdu_len);
 
 	eth = (struct ethhdr *)skb->data;
-	if (eth->h_proto == htons(ETH_P_IPV6))
-		if (ether_addr_equal(skb->data, skb->data + ETH_ALEN)) {
-			wl_err("%s, drop loopback pkt, macaddr:%02x:%02x:%02x:%02x:%02x:%02x\n",
-				__func__, skb->data[0], skb->data[1], skb->data[2],
-				skb->data[3], skb->data[4], skb->data[5]);
-			goto err;
+
+	if (eth->h_proto == htons(ETH_P_IPV6) &&
+		ether_addr_equal(eth->h_dest, eth->h_source)) {
+		wl_err("%s: drop loopback packet, macaddr %pM\n",
+			   __func__, eth->h_dest);
+		goto err;
 		}
 
-	if (READ_ONCE(intf->tdls_flow_count_enable))
-		count_tdls_flow(vif, eth->h_source, skb->len);
+		if (READ_ONCE(intf->tdls_flow_count_enable))
+			count_tdls_flow(vif, eth->h_source, skb->len);
 
-	/* FIXME: We would remove mode in furture, how to modify? */
-	if (((vif->mode == SPRDWL_MODE_AP) ||
-		 (vif->mode == SPRDWL_MODE_P2P_GO)) && msdu_desc->uc_w2w_flag) {
+
+	ap_mode = vif->mode == SPRDWL_MODE_AP ||
+	vif->mode == SPRDWL_MODE_P2P_GO;
+
+	if (ap_mode && msdu_desc->uc_w2w_flag) {
 		skb->dev = ndev;
 		dev_queue_xmit(skb);
 	} else {
-		if (((vif->mode == SPRDWL_MODE_AP) ||
-			 (vif->mode == SPRDWL_MODE_P2P_GO)) &&
-			msdu_desc->bc_mc_w2w_flag) {
-			struct ethhdr *eth = (struct ethhdr *)skb->data;
-
-			if (eth->h_proto != ETH_P_IP &&
-				eth->h_proto != ETH_P_IPV6) {
+		if (ap_mode && msdu_desc->bc_mc_w2w_flag) {
+			if (eth->h_proto != htons(ETH_P_IP) &&
+				eth->h_proto != htons(ETH_P_IPV6)) {
 				tx_skb = pskb_copy(skb, GFP_ATOMIC);
-				if (likely(tx_skb)) {
-					tx_skb->dev = ndev;
-					dev_queue_xmit(tx_skb);
-				}
+			if (likely(tx_skb)) {
+				tx_skb->dev = ndev;
+				dev_queue_xmit(tx_skb);
 			}
+				}
 		}
 
-		/* skb->data MUST point to ETH HDR */
-		sprdwl_filter_rx_tcp_ack(priv, skb->data, msdu_desc->msdu_len);
+		sprdwl_filter_rx_tcp_ack(priv, skb->data, skb->len);
 		sprdwl_netif_rx(skb, ndev);
 	}
 
 	sprdwl_put_vif(vif);
-
 	return;
 
-err:
+	err:
+	#if defined(MORE_DEBUG)
+	if (intf) {
+		intf->stats.rx_errors++;
+		intf->stats.rx_dropped++;
+	}
+	#endif
+	if (vif)
+		sprdwl_put_vif(vif);
+
 	dev_kfree_skb(skb);
-#if defined(MORE_DEBUG)
-	intf->stats.rx_errors++;
-	intf->stats.rx_dropped++;
-#endif
 }
 unsigned short sprdwl_rx_data_process(struct sprdwl_priv *priv,
 					  unsigned char *msg)

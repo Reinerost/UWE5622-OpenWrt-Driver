@@ -1787,17 +1787,20 @@ static void sprdwl_tx_ba_mgmt(struct sprdwl_priv *priv, void *data, int len,
 	u8 *rbuf;
 	u16 rlen = (1 + sizeof(struct host_addba_param));
 
-	msg = sprdwl_cmd_getbuf(priv, len, ctx_id, SPRDWL_HEAD_RSP,
-				cmd_id);
-	if (!msg) {
-		wl_err("%s, %d, get msg err\n", __func__, __LINE__);
-		return;
-	}
 	rbuf = kzalloc(rlen, GFP_KERNEL);
 	if (!rbuf) {
 		wl_err("%s, %d, alloc rbuf err\n", __func__, __LINE__);
 		return;
 	}
+
+	msg = sprdwl_cmd_getbuf(priv, len, ctx_id, SPRDWL_HEAD_RSP,
+							cmd_id);
+	if (!msg) {
+		wl_err("%s, %d, get msg err\n", __func__, __LINE__);
+		kfree(rbuf);
+		return;
+	}
+
 	memcpy(msg->data, data, len);
 	data_ptr = (unsigned char *)data;
 
@@ -1808,15 +1811,23 @@ static void sprdwl_tx_ba_mgmt(struct sprdwl_priv *priv, void *data, int len,
 		goto out;
 	/*if tx ba req failed, need to clear txba map*/
 	if (cmd_id == WIFI_CMD_ADDBA_REQ &&
-		rbuf[0] != ADDBA_REQ_RESULT_SUCCESS) {
+			rlen >= 1 &&
+			rbuf[0] != ADDBA_REQ_RESULT_SUCCESS) {
 		struct host_addba_param *addba;
 		struct sprdwl_peer_entry *peer_entry = NULL;
 		struct sprdwl_intf *intf = get_intf();
 		u16 tid = 0;
 
-		addba = (struct host_addba_param *)(rbuf + 1);
-		peer_entry = &intf->peer_entry[addba->lut_index];
-		tid = addba->addba_param.tid;
+	if (!intf || rlen < 1 + sizeof(*addba))
+			goto out;
+
+	addba = (struct host_addba_param *)(rbuf + 1);
+	tid = addba->addba_param.tid;
+
+	if (addba->lut_index >= MAX_LUT_NUM || tid >= 8)
+			goto out;
+
+	peer_entry = &intf->peer_entry[addba->lut_index];
 		if (!test_and_clear_bit(tid, &peer_entry->ba_tx_done_map))
 			goto out;
 		//wl_err("%s, %d, tx_addba failed, reason=%d, lut_index=%d, tid=%d, map=%lu\n",

@@ -203,6 +203,7 @@ static int sprdwl_start_xmit(struct sk_buff *skb, struct net_device *ndev)
 	u8 *data_temp;
 	struct sprdwl_eap_hdr *eap_temp;
 	struct sprdwl_intf *intf;
+	unsigned int tx_len;
 
 	intf = (struct sprdwl_intf *)vif->priv->hw_priv;
 
@@ -220,10 +221,20 @@ static int sprdwl_start_xmit(struct sk_buff *skb, struct net_device *ndev)
 		goto out;
 	}
 
-	data_temp = (u8 *)(skb->data) + sizeof(struct ethhdr);
+	if (unlikely(skb->len < ETH_HLEN)) {
+		dev_kfree_skb(skb);
+		ndev->stats.tx_dropped++;
+		return NETDEV_TX_OK;
+	}
+
+	data_temp = skb->data + ETH_HLEN;
 	eap_temp = (struct sprdwl_eap_hdr *)data_temp;
+
 	if (vif->mode == SPRDWL_MODE_P2P_GO &&
 		skb->protocol == cpu_to_be16(ETH_P_PAE) &&
+		skb->len >= ETH_HLEN +
+			offsetof(struct sprdwl_eap_hdr, code) +
+			sizeof(eap_temp->code) &&
 		eap_temp->type == EAP_PACKET_TYPE &&
 		eap_temp->code == EAP_FAILURE_CODE) {
 		if (sprdwl_xmit_data2cmd(skb, ndev))
@@ -294,6 +305,10 @@ static int sprdwl_start_xmit(struct sk_buff *skb, struct net_device *ndev)
 		return NETDEV_TX_OK;
 	}
 #endif
+	tx_len = skb->len;
+
+	wl_hex_dump(L_DBG, "TX packet: ", DUMP_PREFIX_OFFSET,
+			16, 1, skb->data, tx_len, 0);
 #if !defined(UWE5621_FTR)
 	/* sprdwl_send_data: offset use 2 for cp bytes align */
 	ret = sprdwl_send_data(vif, msg, skb, 2);
@@ -310,15 +325,13 @@ static int sprdwl_start_xmit(struct sk_buff *skb, struct net_device *ndev)
 		return NETDEV_TX_OK;
 	}
 
-	vif->ndev->stats.tx_bytes += skb->len;
+	vif->ndev->stats.tx_bytes += tx_len;
 	vif->ndev->stats.tx_packets++;
 #if LINUX_VERSION_CODE < KERNEL_VERSION(4, 7, 0)
 	ndev->trans_start = jiffies;
 #else
 	netif_trans_update(vif->ndev);
 #endif
-	wl_hex_dump(L_DBG, "TX packet: ", DUMP_PREFIX_OFFSET,
-				 16, 1, skb->data, skb->len, 0);
 
 out:
 	return NETDEV_TX_OK;

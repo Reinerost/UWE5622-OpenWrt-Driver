@@ -89,24 +89,41 @@ static void adjust_qos_ratio(char *buf, unsigned char offset)
 		   vo_ratio, vi_ratio, be_ratio, wmmac_ratio);
 }
 #endif
-unsigned int new_threshold;
+static unsigned int new_threshold;
+
 static void adjust_tdls_threshold(char *buf, unsigned char offset)
 {
-	unsigned int value = 0;
-	unsigned int i = 0;
-	unsigned int len = strlen(buf) - strlen("tdls_threshold=");
+		unsigned int value;
+		int ret;
 
-	for (i = 0; i < len; (value *= 10), i++) {
-		if ((buf[offset + i] >= '0') &&
-		   (buf[offset + i] <= '9')) {
-			value += (buf[offset + i] - '0');
-		} else {
-			value /= 10;
-			break;
+		if (!buf || offset >= strlen(buf))
+				return;
+
+		ret = kstrtouint(buf + offset, 10, &value);
+		if (ret || value > U16_MAX) {
+				wl_err("%s: invalid TDLS threshold\n", __func__);
+				return;
 		}
-	}
-	new_threshold = value;
-	wl_err("%s, change tdls_threshold to %d\n", __func__, value);
+
+		WRITE_ONCE(new_threshold, value);
+
+		wl_info("%s: TDLS threshold changed to %u\n",
+				__func__, value);
+}
+
+/* Caller must hold tdls_flow_lock. */
+static void sprdwl_tdls_update_enable(struct sprdwl_intf *intf)
+{
+		unsigned int i;
+
+		for (i = 0; i < MAX_TDLS_PEER; i++) {
+				if (intf->tdls_flow_count[i].valid) {
+						WRITE_ONCE(intf->tdls_flow_count_enable, 1);
+				return;
+				}
+		}
+
+		WRITE_ONCE(intf->tdls_flow_count_enable, 0);
 }
 
 struct debuginfo_s {
@@ -139,170 +156,199 @@ void sprdwl_free_data(void *data, int buffer_type)
 	}
 }
 
-void sprdwl_tdls_flow_flush(struct sprdwl_vif *vif, const u8 *peer, u8 oper)
+void sprdwl_tdls_flow_flush(struct sprdwl_vif *vif,
+							const u8 *peer, u8 oper)
 {
-	struct sprdwl_intf *intf = vif->priv->hw_priv;
-	u8 i;
+		struct sprdwl_intf *intf = vif->priv->hw_priv;
+		unsigned int i;
 
-	if (oper == NL80211_TDLS_SETUP || oper == NL80211_TDLS_ENABLE_LINK) {
+		if (!peer)
+				return;
+
+		if (oper != NL80211_TDLS_SETUP &&
+			oper != NL80211_TDLS_ENABLE_LINK)
+				return;
+
+		spin_lock_bh(&intf->tdls_flow_lock);
+
 		for (i = 0; i < MAX_TDLS_PEER; i++) {
+				if (!intf->tdls_flow_count[i].valid)
+						continue;
+
 			if (ether_addr_equal(intf->tdls_flow_count[i].da,
-						 peer)) {
-				memset(&intf->tdls_flow_count[i],
-					   0,
-					   sizeof(struct tdls_flow_count_para));
-				break;
+								peer)) {
+					memset(&intf->tdls_flow_count[i], 0,
+							sizeof(intf->tdls_flow_count[i]));
+					break;
 			}
 		}
-	}
+
+		sprdwl_tdls_update_enable(intf);
+
+		spin_unlock_bh(&intf->tdls_flow_lock);
 }
 
-void sprdwl_event_tdls_flow_count(struct sprdwl_vif *vif, u8 *data, u16 len)
+void sprdwl_event_tdls_flow_count(struct sprdwl_vif *vif,
+								  u8 *data, u16 len)
 {
-	struct sprdwl_intf *intf = vif->priv->hw_priv;
-	u8 i;
-	u8 found = 0;
-	struct tdls_update_peer_infor *peer_info =
-		(struct tdls_update_peer_infor *)data;
-	ktime_t kt;
+		struct sprdwl_intf *intf = vif->priv->hw_priv;
+		struct tdls_update_peer_infor *peer_info;
+		struct tdls_flow_count_para *entry = NULL;
+		struct tdls_flow_count_para *free_entry = NULL;
+		unsigned int i;
 
-	if (len < sizeof(struct tdls_update_peer_infor)) {
-		wl_err("%s, event data len not in range\n", __func__);
-		return;
-	}
-	for (i = 0; i < MAX_TDLS_PEER; i++) {
-		if (ether_addr_equal(intf->tdls_flow_count[i].da,
-					 peer_info->da)) {
-			found = 1;
-			break;
+		if (!data || len < sizeof(*peer_info)) {
+				wl_err("%s: invalid TDLS event length\n", __func__);
+				return;
 		}
-	}
-	/*0 to delete entry*/
-	if (peer_info->valid == 0) {
-		if (found == 0) {
-			wl_err("%s, invalid da, fail to del\n", __func__);
-			return;
+
+		peer_info = (struct tdls_update_peer_infor *)data;
+
+		if (peer_info->valid > 1) {
+				wl_err("%s: invalid TDLS valid flag\n", __func__);
+				return;
 		}
-		memset(&intf->tdls_flow_count[i],
-			   0,
-			   sizeof(struct tdls_flow_count_para));
+
+		if (peer_info->valid && !peer_info->timer) {
+				wl_err("%s: invalid TDLS timer\n", __func__);
+				return;
+		}
+
+		spin_lock_bh(&intf->tdls_flow_lock);
 
 		for (i = 0; i < MAX_TDLS_PEER; i++) {
-			if (intf->tdls_flow_count[i].valid == 1)
-				found++;
-		}
-		if (found == 1)
-			intf->tdls_flow_count_enable = 0;
-	} else if (peer_info->valid == 1) {
-		if (found == 0) {
-			for (i = 0; i < MAX_TDLS_PEER; i++) {
-				if (intf->tdls_flow_count[i].valid == 0) {
-					found = 1;
+				struct tdls_flow_count_para *p;
+
+				p = &intf->tdls_flow_count[i];
+
+				if (!p->valid) {
+						if (!free_entry)
+								free_entry = p;
+				continue;
+			}
+
+			if (ether_addr_equal(p->da, peer_info->da)) {
+					entry = p;
 					break;
-				}
 			}
 		}
-		if (found == 0) {
-			wl_err("%s, no free TDLS entry\n", __func__);
-			i = 0;
+
+		if (!peer_info->valid) {
+				if (entry)
+						memset(entry, 0, sizeof(*entry));
+
+			goto out;
 		}
 
-		intf->tdls_flow_count_enable = 1;
-		intf->tdls_flow_count[i].valid = 1;
-		ether_addr_copy(intf->tdls_flow_count[i].da, peer_info->da);
-		intf->tdls_flow_count[i].threshold = peer_info->txrx_len;
-		intf->tdls_flow_count[i].data_len_counted = 0;
+		if (!entry)
+				entry = free_entry;
 
-		wl_info("%s,%d, tdls_id=%d,threshold=%d, timer=%d, da=(%pM)\n",
-			__func__, __LINE__, i,
-			intf->tdls_flow_count[i].threshold,
-			peer_info->timer, peer_info->da);
+		if (!entry) {
+				wl_err("%s: no free TDLS entry\n", __func__);
+				goto out;
+		}
 
-		kt = ktime_get();
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 10, 0)
-		intf->tdls_flow_count[i].start_mstime =
-			(u32)(div_u64(kt, NSEC_PER_MSEC));
-#else
-		intf->tdls_flow_count[i].start_mstime =
-			(u32)(div_u64(kt.tv64, NSEC_PER_MSEC));
-#endif
-		intf->tdls_flow_count[i].timer =
-			peer_info->timer;
-		wl_info("%s,%d, tdls_id=%d,start_time:%u\n",
-			__func__, __LINE__, i,
-			intf->tdls_flow_count[i].start_mstime);
-	}
+		memset(entry, 0, sizeof(*entry));
+
+		ether_addr_copy(entry->da, peer_info->da);
+
+		entry->threshold = peer_info->txrx_len;
+		entry->timer = peer_info->timer;
+		entry->start_mstime = (u32)ktime_to_ms(ktime_get());
+		entry->valid = 1;
+
+out:
+		sprdwl_tdls_update_enable(intf);
+
+		spin_unlock_bh(&intf->tdls_flow_lock);
 }
 
-void count_tdls_flow(struct sprdwl_vif *vif, u8 *data, u16 len)
+void count_tdls_flow(struct sprdwl_vif *vif,
+					 const u8 *peer, unsigned int len)
 {
-	u8 i, found = 0;
-	u32 msec;
-	u8 elapsed_time;
-	u8 unit_time;
-	ktime_t kt;
-	struct sprdwl_intf *intf = (struct sprdwl_intf *)vif->priv->hw_priv;
-	int ret = 0;
+		struct sprdwl_intf *intf = vif->priv->hw_priv;
+		struct tdls_flow_count_para *entry = NULL;
+		unsigned int i;
+		unsigned int threshold;
+		u32 msec;
+		u32 elapsed_time;
+		u32 unit_time;
+		u64 limit;
+		u64 total;
+		u8 tdls_peer[ETH_ALEN];
+		bool connect = false;
 
-	for (i = 0; i < MAX_TDLS_PEER; i++) {
-		if ((intf->tdls_flow_count[i].valid == 1) &&
-			(ether_addr_equal(data, intf->tdls_flow_count[i].da)))
-			goto count_it;
-	}
-	return;
+		if (!peer || !len)
+				return;
 
-count_it:
-	if (new_threshold != 0)
-		intf->tdls_flow_count[i].threshold = new_threshold;
-	kt = ktime_get();
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 10, 0)
-	msec = (u32)(div_u64(kt, NSEC_PER_MSEC));
-#else
-	msec = (u32)(div_u64(kt.tv64, NSEC_PER_MSEC));
-#endif
-	elapsed_time =
-		(msec - intf->tdls_flow_count[i].start_mstime) / MSEC_PER_SEC;
-	unit_time = elapsed_time / intf->tdls_flow_count[i].timer;
-	wl_info("%s,%d, tdls_id=%d, len_counted=%d, len=%d, threshold=%dK\n",
-		__func__, __LINE__, i,
-		intf->tdls_flow_count[i].data_len_counted, len,
-		intf->tdls_flow_count[i].threshold);
-	wl_info("currenttime=%u, elapsetime=%d, unit_time=%d\n",
-		msec, elapsed_time, unit_time);
+		spin_lock_bh(&intf->tdls_flow_lock);
 
-	if ((intf->tdls_flow_count[i].data_len_counted == 0 &&
-		 len > (intf->tdls_flow_count[i].threshold * 1024)) ||
-		(intf->tdls_flow_count[i].data_len_counted > 0 &&
-		((intf->tdls_flow_count[i].data_len_counted + len) >
-		 intf->tdls_flow_count[i].threshold * 1024 *
-		 ((unit_time == 0) ? 1 : unit_time)))) {
-		ret = sprdwl_send_tdls_cmd(vif, vif->ctx_id,
-					   (u8 *)intf->tdls_flow_count[i].da,
-					   SPRDWL_TDLS_CMD_CONNECT);
-		memset(&intf->tdls_flow_count[i], 0,
-				   sizeof(struct tdls_flow_count_para));
-	} else {
-		if (intf->tdls_flow_count[i].data_len_counted == 0) {
-			intf->tdls_flow_count[i].start_mstime = msec;
-			intf->tdls_flow_count[i].data_len_counted += len;
+		if (!intf->tdls_flow_count_enable)
+				goto out;
+
+		for (i = 0; i < MAX_TDLS_PEER; i++) {
+				struct tdls_flow_count_para *p;
+
+				p = &intf->tdls_flow_count[i];
+
+				if (p->valid && ether_addr_equal(p->da, peer)) {
+						entry = p;
+						break;
+				}
 		}
-		if ((intf->tdls_flow_count[i].data_len_counted > 0) &&
-			unit_time > 1) {
-			intf->tdls_flow_count[i].start_mstime = msec;
-			intf->tdls_flow_count[i].data_len_counted = len;
+
+		if (!entry)
+				goto out;
+
+		if (!entry->timer)
+				goto out;
+
+		threshold = READ_ONCE(new_threshold);
+
+		if (!threshold)
+				threshold = entry->threshold;
+
+		msec = (u32)ktime_to_ms(ktime_get());
+
+		if (!entry->data_len_counted)
+				entry->start_mstime = msec;
+
+		elapsed_time = (msec - entry->start_mstime) /
+						MSEC_PER_SEC;
+
+		unit_time = elapsed_time / entry->timer;
+
+		limit = (u64)threshold * 1024 *
+				max_t(u32, unit_time, 1);
+
+		total = entry->data_len_counted + len;
+
+		if (total > limit) {
+				ether_addr_copy(tdls_peer, entry->da);
+
+				memset(entry, 0, sizeof(*entry));
+
+				sprdwl_tdls_update_enable(intf);
+
+				connect = true;
+		} else if (unit_time > 1) {
+				entry->start_mstime = msec;
+				entry->data_len_counted = len;
+		} else {
+				entry->data_len_counted = total;
 		}
-		if ((intf->tdls_flow_count[i].data_len_counted > 0) &&
-			unit_time <= 1) {
-			intf->tdls_flow_count[i].data_len_counted += len;
+
+out:
+		spin_unlock_bh(&intf->tdls_flow_lock);
+
+		if (connect) {
+				if (sprdwl_send_tdls_cmd(vif, vif->ctx_id,
+										tdls_peer,
+										SPRDWL_TDLS_CMD_CONNECT))
+						wl_err("%s: failed to queue TDLS command\n",
+								__func__);
 		}
 	}
-	for (i = 0; i < MAX_TDLS_PEER; i++) {
-		if (intf->tdls_flow_count[i].valid == 1)
-			found++;
-	}
-	if (found == 0)
-		intf->tdls_flow_count_enable = 0;
-}
 
 #define SPRDWL_SDIO_DEBUG_BUFLEN 512
 static ssize_t sprdwl_intf_read_info(struct file *file,
@@ -718,6 +764,7 @@ static int sprdwl_probe(struct platform_device *pdev)
 	intf->pdev = pdev;
 	sprdwl_dev = &pdev->dev;
 	spin_lock_init(&intf->peer_lock);
+	spin_lock_init(&intf->tdls_flow_lock);
 
 	for (i = 0; i < MAX_LUT_NUM; i++)
 		intf->peer_entry[i].ctx_id = 0xff;

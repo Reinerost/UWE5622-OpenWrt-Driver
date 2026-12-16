@@ -40,6 +40,8 @@ int sprdwl_send_data(struct sprdwl_vif *vif, struct sprdwl_msg_buf *msg,
 	int delta;
 	unsigned long align_addr;
 	unsigned char *buf = NULL;
+	u8 tdls_peer[ETH_ALEN];
+	bool tdls_count = false;
 /*TODO temp for MARLIN2*/
 #ifndef UWE5621_FTR
 	struct sprdwl_data_hdr *hdr;
@@ -85,19 +87,22 @@ int sprdwl_send_data(struct sprdwl_vif *vif, struct sprdwl_msg_buf *msg,
 	buf = skb->data + msg->eth_offset;
 
 	if (sprdwl_filter_send_tcp_ack(vif->priv, msg, buf, plen))
-		return 0;
+			return 0;
 
-	ret = sprdwl_intf_tx(vif->priv, msg);
-	if (ret)
-		wl_err("%s TX data Err: %d\n", __func__, ret);
+	if (READ_ONCE(intf->tdls_flow_count_enable) &&
+		vif->sm_state == SPRDWL_CONNECTED &&
+		plen >= ETH_HLEN) {
+			ether_addr_copy(tdls_peer, buf);
+			tdls_count = true;
+	}
 
-	if (intf->tdls_flow_count_enable == 1 &&
-		vif->sm_state == SPRDWL_CONNECTED)
-		count_tdls_flow(vif,
-				skb->data + offset + intf->hif_offset,
-				skb->len - offset - intf->hif_offset);
+		ret = sprdwl_intf_tx(vif->priv, msg);
+		if (ret)
+				wl_err("%s TX data Err: %d\n", __func__, ret);
+		else if (tdls_count)
+				count_tdls_flow(vif, tdls_peer, plen);
 
-	return ret;
+		return ret;
 }
 
 #if defined FPGA_LOOPBACK_TEST
@@ -214,10 +219,8 @@ void sprdwl_rx_skb_process(struct sprdwl_priv *priv, struct sk_buff *skb)
 			goto err;
 		}
 
-	if (intf->tdls_flow_count_enable == 1)
-		count_tdls_flow(vif,
-				skb->data + ETH_ALEN,
-				skb->len - ETH_ALEN);
+	if (READ_ONCE(intf->tdls_flow_count_enable))
+		count_tdls_flow(vif, eth->h_source, skb->len);
 
 	/* FIXME: We would remove mode in furture, how to modify? */
 	if (((vif->mode == SPRDWL_MODE_AP) ||

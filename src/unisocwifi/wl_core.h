@@ -119,11 +119,10 @@ struct txrx_stats {
 struct tdls_flow_count_para {
 	u8 valid;
 	u8 da[ETH_ALEN];
-	/*u8 timer;seconds*/
-	u16 threshold;/*bytes*/
-	u16 data_len_counted;/*bytes*/
-	u32 start_mstime;/*ms*/
-	u8 timer;/*seconds*/
+	u16 threshold;          /* KiB */
+	u64 data_len_counted;   /* bytes */
+	u32 start_mstime;       /* ms */
+	u8 timer;               /* seconds */
 };
 
 #define MAX_TDLS_PEER 32
@@ -170,6 +169,7 @@ struct sprdwl_intf {
 	struct txrx_stats stats;
 #endif
 
+	spinlock_t tdls_flow_lock;
 	u8 tdls_flow_count_enable;
 	struct tdls_flow_count_para tdls_flow_count[MAX_TDLS_PEER];
 	/*suspend_mode:ap suspend/resumed status
@@ -210,6 +210,7 @@ void sprdwl_free_data(void *data, int buffer_type);
 enum sprdwl_hw_type sprd_core_get_hwintf_mode(void);
 
 void sprdwl_event_tdls_flow_count(struct sprdwl_vif *vif, u8 *data, u16 len);
-void count_tdls_flow(struct sprdwl_vif *vif, u8 *data, u16 len);
+void count_tdls_flow(struct sprdwl_vif *vif,
+					 const u8 *peer, unsigned int len);
 void sprdwl_tdls_flow_flush(struct sprdwl_vif *vif, const u8 *peer, u8 oper);
 #endif

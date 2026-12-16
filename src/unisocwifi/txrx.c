@@ -79,9 +79,10 @@ int sprdwl_send_data(struct sprdwl_vif *vif, struct sprdwl_msg_buf *msg,
 		}
 	}
 #endif
-	buf = skb->data + skb->len - plen;
-
 	sprdwl_fill_msg(msg, skb, skb->data, skb->len);
+
+	msg->eth_offset = skb->len - plen;
+	buf = skb->data + msg->eth_offset;
 
 	if (sprdwl_filter_send_tcp_ack(vif->priv, msg, buf, plen))
 		return 0;

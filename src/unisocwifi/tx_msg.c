@@ -120,14 +120,14 @@ void sprdwl_tx_free_msg_buf(void *pdev, struct sprdwl_msg_buf *msg)
 }
 
 static inline void
-sprdwl_queue_data_msg_buf(struct sprdwl_msg_buf *msg_buf)
+sprdwl_queue_data_msg_buf(struct sprdwl_msg_buf *msg_buf,
+						  struct sprdwl_tx_msg *tx_msg)
 {
 #ifdef OTT_UWE
 	struct tx_msdu_dscr *dscr = (struct tx_msdu_dscr *)(msg_buf->tran_data + FOUR_BYTES_ALIGN_OFFSET);
 #else
 	struct tx_msdu_dscr *dscr = (struct tx_msdu_dscr *)(msg_buf->tran_data);
 #endif
-
 	spin_lock_bh(&msg_buf->data_list->p_lock);
 	/*to make sure ARP/TDLS/preauth can be tx ASAP*/
 	if (dscr->tx_ctrl.sw_rate == 1)
@@ -135,6 +135,8 @@ sprdwl_queue_data_msg_buf(struct sprdwl_msg_buf *msg_buf)
 	else
 		list_add_tail(&msg_buf->list, &msg_buf->data_list->head_list);
 	atomic_inc(&msg_buf->data_list->l_num);
+	atomic_inc(&tx_msg->tx_list[msg_buf->mode]->mode_list_num);
+
 	spin_unlock_bh(&msg_buf->data_list->p_lock);
 }
 
@@ -1169,12 +1171,15 @@ exit:
 }
 
 static void prepare_addba(struct sprdwl_intf *intf, unsigned char lut_index,
-		   struct sk_buff *skb, struct sprdwl_peer_entry *peer_entry,
-		   unsigned char tid)
+						  const u8 *da, struct sprdwl_peer_entry *peer_entry,
+						  unsigned char tid)
 {
+	if (!peer_entry || lut_index >= MAX_LUT_NUM ||
+		tid >= ARRAY_SIZE(peer_entry->time))
+		return;
+
 	if (intf->tx_num[lut_index] > 9 &&
-		peer_entry &&
-		(peer_entry->ip_acquired || !sprdwl_is_group(skb->data)) &&
+		(peer_entry->ip_acquired || !is_multicast_ether_addr(da)) &&
 		peer_entry->ht_enable &&
 		peer_entry->vowifi_enabled != 1 &&
 		!test_bit(tid, &peer_entry->ba_tx_done_map)) {
@@ -1196,113 +1201,145 @@ static void prepare_addba(struct sprdwl_intf *intf, unsigned char lut_index,
 int sprdwl_tx_msg_func(void *pdev, struct sprdwl_msg_buf *msg)
 {
 	u16 len;
+	u8 msg_type = msg->msg_type;
 	unsigned char *info;
 	struct sprdwl_intf *intf = (struct sprdwl_intf *)pdev;
-	struct sprdwl_tx_msg *tx_msg = (struct sprdwl_tx_msg *)intf->sprdwl_tx;
+	struct sprdwl_tx_msg *tx_msg =
+			(struct sprdwl_tx_msg *)intf->sprdwl_tx;
 	unsigned int qos_index = 0;
 	struct sprdwl_peer_entry *peer_entry = NULL;
 	unsigned char tid = 0, tos = 0;
-	struct tx_msdu_dscr *dscr = (struct tx_msdu_dscr *)msg->tran_data;
+	struct tx_msdu_dscr *dscr;
+	unsigned int dscr_offset = 0;
 
 	if (msg->msglist == &tx_msg->tx_list_cmd) {
-		len = SPRDWL_MAX_CMD_TXLEN;
-		info = "cmd";
-		msg->timeout = jiffies + tx_msg->cmd_timeout;
+			len = SPRDWL_MAX_CMD_TXLEN;
+			info = "cmd";
+			msg->timeout = jiffies + tx_msg->cmd_timeout;
 	} else {
-		len = SPRDWL_MAX_DATA_TXLEN;
-		info = "data";
-		msg->timeout = jiffies + tx_msg->data_timeout;
+			len = SPRDWL_MAX_DATA_TXLEN;
+			info = "data";
+			msg->timeout = jiffies + tx_msg->data_timeout;
 	}
 
 	if (msg->len > len) {
-		wl_err("%s err:%s too long:%d > %d,drop it\n",
-				   __func__, info, msg->len, len);
+			wl_err("%s err:%s too long:%d > %d,drop it\n",
+					__func__, info, msg->len, len);
 #if defined(MORE_DEBUG)
-		intf->stats.tx_dropped++;
+			intf->stats.tx_dropped++;
 #endif
-		if (msg->msg_type == SPRDWL_TYPE_DATA)
-			sprdwl_move_tcpack_msg(intf->priv, msg);
-		INIT_LIST_HEAD(&msg->list);
-		sprdwl_free_msg_buf(msg, msg->msglist);
-		return -EPERM;
-	}
+			if (msg_type == SPRDWL_TYPE_DATA) {
+				sprdwl_move_tcpack_msg(intf->priv, msg);
+			}
 
-#ifdef OTT_UWE
-	dscr = (struct tx_msdu_dscr *)(msg->tran_data + 3);
-#else
-	dscr = (struct tx_msdu_dscr *)(msg->tran_data);
-#endif
+				INIT_LIST_HEAD(&msg->list);
+				sprdwl_free_msg_buf(msg, msg->msglist);
+				return -EPERM;
+	}
 
 	if (msg->msglist == &tx_msg->tx_list_qos_pool) {
-		struct peer_list *data_list;
+			struct peer_list *data_list;
+			if ((unsigned int)msg->mode >= SPRDWL_MODE_MAX ||
+				!tx_msg->tx_list[msg->mode])
+					goto err_invalid;
 
 #ifdef OTT_UWE
-		qos_index = get_tid_qosindex(msg->skb, 11 + 3, &tid, &tos);
-#else
-		qos_index = get_tid_qosindex(msg->skb, 11, &tid, &tos);
+		dscr_offset = FOUR_BYTES_ALIGN_OFFSET;
 #endif
+
+		if (!msg->skb || !msg->tran_data ||
+			msg->tran_data != msg->skb->data ||
+			msg->len != msg->skb->len ||
+			msg->eth_offset < dscr_offset + sizeof(*dscr) ||
+			skb_headlen(msg->skb) < msg->eth_offset + ETH_HLEN)
+			goto err_invalid;
+
+		dscr = (struct tx_msdu_dscr *)
+		(msg->skb->data + dscr_offset);
+
+		qos_index = get_tid_qosindex(msg->skb,
+									 msg->eth_offset,
+									&tid, &tos);
 
 #ifdef WMMAC_WFA_CERTIFICATION
-		qos_index = change_priority_if(intf->priv, &tid, &tos, msg->len);
-		wl_debug("%s qos_index: %d tid: %d, tos:%d\n", __func__, qos_index, tid, tos);
+			qos_index = change_priority_if(intf->priv,
+											&tid, &tos, msg->len);
+
+			wl_debug("%s qos_index: %d tid: %d, tos:%d\n",
+					__func__, qos_index, tid, tos);
+
 		if (SPRDWL_AC_MAX == qos_index) {
-			sprdwl_move_tcpack_msg(intf->priv, msg);
-			INIT_LIST_HEAD(&msg->list);
-			sprdwl_free_msg_buf(msg, msg->msglist);
-			return -EPERM;
+					sprdwl_move_tcpack_msg(intf->priv, msg);
+					INIT_LIST_HEAD(&msg->list);
+					sprdwl_free_msg_buf(msg, msg->msglist);
+					return -EPERM;
 		}
 #endif
-		/*send group in BK to avoid FW hang*/
+
+		if (dscr->sta_lut_index >= MAX_LUT_NUM ||
+			qos_index >= SPRDWL_AC_MAX ||
+			tid >= 8)
+				goto err_invalid;
+
+		/* Send group in BK to avoid FW hang */
 		if ((msg->mode == SPRDWL_MODE_AP ||
 			msg->mode == SPRDWL_MODE_P2P_GO) &&
-			(dscr->sta_lut_index < 6)) {
-			qos_index = SPRDWL_AC_BK;
-			tid = prio_1;
-			wl_debug("%s, %d, SOFTAP/GO group go as BK\n", __func__, __LINE__);
-		} else {
-			intf->tx_num[dscr->sta_lut_index]++;
-		}
-		dscr->buffer_info.msdu_tid = tid;
-		peer_entry = &intf->peer_entry[dscr->sta_lut_index];
-/*TODO. temp for MARLIN2 test*/
-#if 0
-		qos_index = qos_match_q(&tx_msg->tx_list_data,
-					msg->skb, 10);/*temp for test*/
-#endif
-		data_list =
-			&tx_msg->tx_list[msg->mode]->q_list[qos_index].p_list[dscr->sta_lut_index];
-		tx_msg->tx_list[msg->mode]->lut_id = dscr->sta_lut_index;
-		/*if ((qos_index == SPRDWL_AC_VO) ||
-			(qos_index == SPRDWL_AC_VI) ||
-			(qos_index == SPRDWL_AC_BE && data_list->l_num <= BE_TOTAL_QUOTA) ||
-			(qos_index == SPRDWL_AC_BK && data_list->l_num <= BK_TOTAL_QUOTA)
-			) {*/
+			dscr->sta_lut_index < 6) {
+				qos_index = SPRDWL_AC_BK;
+				tid = prio_1;
+
+				wl_debug("%s, %d, SOFTAP/GO group go as BK\n",
+						__func__, __LINE__);
+			} else {
+					intf->tx_num[dscr->sta_lut_index]++;
+			}
+
+			dscr->buffer_info.msdu_tid = tid;
+			peer_entry = &intf->peer_entry[dscr->sta_lut_index];
+
+			data_list =
+						&tx_msg->tx_list[msg->mode]->
+						q_list[qos_index].p_list[dscr->sta_lut_index];
+
+			tx_msg->tx_list[msg->mode]->lut_id =
+			dscr->sta_lut_index;
+
+			prepare_addba(intf, dscr->sta_lut_index,
+						  msg->skb->data + msg->eth_offset,
+							peer_entry, tid);
+
 			msg->data_list = data_list;
-			sprdwl_queue_data_msg_buf(msg);
-			atomic_inc(&tx_msg->tx_list[msg->mode]->mode_list_num);
-		/*} else {
-			dev_kfree_skb(msg->skb);
-			INIT_LIST_HEAD(&msg->list);
-			sprdwl_free_msg_buf(msg, msg->msglist);
-			return 0;
-		}*/
+			sprdwl_queue_data_msg_buf(msg, tx_msg);
+
+	} else if (msg_type != SPRDWL_TYPE_DATA) {
+		sprdwl_queue_msg_buf(msg, msg->msglist);
 	}
 
-	if (msg->msg_type != SPRDWL_TYPE_DATA)
-		sprdwl_queue_msg_buf(msg, msg->msglist);
+	if (msg_type == SPRDWL_TYPE_CMD)
+			tx_up(tx_msg);
 
-	prepare_addba(intf, dscr->sta_lut_index, (struct sk_buff *)msg->skb,
-			 peer_entry, tid);
-
-	if (msg->msg_type == SPRDWL_TYPE_CMD)
-		tx_up(tx_msg);
-	if (msg->msg_type == SPRDWL_TYPE_DATA &&
+	if (msg_type == SPRDWL_TYPE_DATA &&
 		((intf->fw_awake == 0 &&
 		intf->fw_power_down == 1) ||
 		intf->fw_awake == 1))
 		tx_up(tx_msg);
 
 	return 0;
+
+	err_invalid:
+			wl_err("%s: invalid TX queue parameters\n", __func__);
+
+	#if defined(MORE_DEBUG)
+			intf->stats.tx_dropped++;
+	#endif
+
+			if (msg_type == SPRDWL_TYPE_DATA)
+				sprdwl_move_tcpack_msg(intf->priv, msg);
+
+			INIT_LIST_HEAD(&msg->list);
+			sprdwl_free_msg_buf(msg, msg->msglist);
+
+			return -EINVAL;
 }
 
 static int sprdwl_tx_work_queue(void *data)

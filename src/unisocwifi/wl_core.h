@@ -77,7 +77,7 @@ struct sprdwl_peer_entry {
 	unsigned long ba_tx_done_map;
 	u8 vowifi_enabled;
 	u8 vowifi_pkt_cnt;
-	struct timespec time[6 + 1];
+	struct timespec time[8];
 };
 
 #if defined(MORE_DEBUG)

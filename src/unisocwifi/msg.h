@@ -167,6 +167,7 @@ struct sprdwl_msg_buf {
 	u8 type;
 	u8 mode;
 	u16 len;
+	u16 eth_offset;
 	unsigned long timeout;
 	/* marlin 2 */
 	unsigned int fifo_id;
@@ -182,11 +183,12 @@ struct sprdwl_msg_buf {
 };
 
 static inline void sprdwl_fill_msg(struct sprdwl_msg_buf *msg,
-				   struct sk_buff *skb, void *data, u16 len)
+								   struct sk_buff *skb, void *data, u16 len)
 {
 	msg->skb = skb;
 	msg->tran_data = data;
 	msg->len = len;
+	msg->eth_offset = 0;
 }
 
 static inline int sprdwl_msg_ref(struct sprdwl_msg_list *msglist)

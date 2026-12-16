@@ -84,48 +84,91 @@ void init_default_qos_map(void)
 
 unsigned int pkt_get_prio(void *skb, int data_offset, unsigned char *tos)
 {
-	struct ether_header *eh;
-	struct ethervlan_header *evh;
-	unsigned char *pktdata;
-	unsigned int priority = prio_6;
+	struct sk_buff *s = skb;
+	const u8 *pktdata;
+	const u8 *ip_body;
+	unsigned int len;
+	unsigned int priority = prio_0;
+	u16 ether_type;
+	u16 vlan_tag;
 
-	pktdata = ((struct sk_buff *)(skb))->data + data_offset;
-	eh = (struct ether_header *)pktdata;
+	*tos = 0;
 
-	if (eh->ether_type == cpu_to_be16(ETHER_TYPE_8021Q)) {
-		unsigned short vlan_tag;
-		int vlan_prio;
+	if (!s)
+			return priority;
 
-		evh = (struct ethervlan_header *)eh;
+	len = skb_headlen(s);
 
-		vlan_tag = be16_to_cpu(evh->vlan_tag);
-		vlan_prio = (int)(vlan_tag >> VLAN_PRI_SHIFT) & VLAN_PRI_MASK;
-		priority = vlan_prio;
-	} else {
-		unsigned char *ip_body = pktdata + sizeof(struct ether_header);
-		unsigned char tos_tc = IP_TOS46(ip_body) & 0xE0;
+	if (data_offset < 0 ||
+		(unsigned int)data_offset > len)
+			goto out;
 
-		*tos = IP_TOS46(ip_body);
-		switch (tos_tc) {
-		case 0x00:
-		case 0x60:
-			priority = prio_0;/*BE*/
+	len -= data_offset;
+
+	if (len < sizeof(struct ether_header))
+			goto out;
+
+	pktdata = s->data + data_offset;
+
+	ether_type = ((u16)pktdata[12] << 8) | pktdata[13];
+
+	switch (ether_type) {
+	case ETHER_TYPE_8021Q:
+			if (len < 18)
+					goto out;
+
+			vlan_tag = ((u16)pktdata[14] << 8) | pktdata[15];
+			priority = (vlan_tag >> VLAN_PRI_SHIFT) & VLAN_PRI_MASK;
+			goto out;
+
+	case ETHER_TYPE_IP:
+			if (len < sizeof(struct ether_header) + 20)
+					goto out;
+
+			ip_body = pktdata + sizeof(struct ether_header);
+
+			if (IP_VER(ip_body) != IP_VER_4)
+					goto out;
+
+			*tos = IPV4_TOS(ip_body);
 			break;
-		case 0x20:
-		case 0x40:
-			priority = prio_1;/*BK*/
+
+	case ETHER_TYPE_IPV6:
+			if (len < sizeof(struct ether_header) + 40)
+					goto out;
+
+			ip_body = pktdata + sizeof(struct ether_header);
+
+			if (IP_VER(ip_body) != IP_VER_6)
+					goto out;
+
+			*tos = IPV6_TRAFFIC_CLASS(ip_body);
 			break;
-		case 0x80:
-		case 0xA0:
-			priority = prio_4;/*VI*/
-			break;
-		default:
-			priority = prio_6;/*VO*/
-			break;
-		}
+
+	default:
+			goto out;
 	}
 
-	PKT_SET_PRIO(skb, priority);
+	switch (*tos & 0xe0) {
+	case 0x00:
+	case 0x60:
+			priority = prio_0;
+			break;
+	case 0x20:
+	case 0x40:
+			priority = prio_1;
+			break;
+	case 0x80:
+	case 0xa0:
+			priority = prio_4;
+			break;
+	default:
+			priority = prio_6;
+			break;
+	}
+
+	out:
+	PKT_SET_PRIO(s, priority);
 	return priority;
 }
 
@@ -347,184 +390,39 @@ OUT:
 
 unsigned int tid_map_to_qosindex(unsigned char tid)
 {
-	qos_head_type_t qos_index = SPRDWL_AC_BE;
-
 	switch (tid) {
-	case prio_1:
-		qos_index = SPRDWL_AC_BK;
-		break;
-	case prio_4:
-		qos_index = SPRDWL_AC_VI;
-		break;
-	case prio_6:
-		qos_index = SPRDWL_AC_VO;
-		break;
-	default:
-		qos_index = SPRDWL_AC_BE;
-		break;
+		case 1:
+		case 2:
+			return SPRDWL_AC_BK;
+
+		case 4:
+		case 5:
+			return SPRDWL_AC_VI;
+
+		case 6:
+		case 7:
+			return SPRDWL_AC_VO;
+
+		case 0:
+		case 3:
+		default:
+			return SPRDWL_AC_BE;
 	}
-	/*return data_type as qos queue index*/
-	return qos_index;
 }
 
-unsigned int get_tid_qosindex(void *skb, int data_offset, unsigned char *tid, unsigned char *tos)
+unsigned int get_tid_qosindex(void *skb, int data_offset,
+						  unsigned char *tid, unsigned char *tos)
 {
-	int priority;
-	struct ether_header *eh;
+	*tid = prio_0;
+	*tos = 0;
 
-	if (0 == g_qos_enable)
+	if (!g_qos_enable)
 		return SPRDWL_AC_BE;
-	/* vo vi bk be*/
-	eh =
-	(struct ether_header *)(((struct sk_buff *)(skb))->data + data_offset);
 
-	/*if (cpu_to_be16(ETHER_TYPE_IP) != eh->ether_type &&
-	   cpu_to_be16(ETHER_TYPE_IPV6) != eh->ether_type) {
-		goto OUT;
-	}*/
-	priority = pkt_get_prio(skb, data_offset, tos);
-	*tid = priority;
+	*tid = pkt_get_prio(skb, data_offset, tos);
 
-	/*return data_type as qos queue index*/
 	return tid_map_to_qosindex(*tid);
 }
-#if 0
-void qos_wfq(struct tx_t *qos)
-{
-	int t, i, j, weight, q[4] = {0}, list_num[4] = {0, 0, 0, 0};
-
-	for (i = 0, t = 0, weight = 0; i < 4; i++) {
-		for (j = 0; j < MAX_LUT_NUM; j++)
-			list_num[i] += get_list_num(&qos->q_list[i].p_list[j].head_list);
-		if (list_num[i] > 0) {
-			q[t] = i;
-			t++;
-		}
-	}
-	if (0 == t)
-		return;
-	for (i = 0; i < t; i++)
-		weight += wfq_table[t][i];
-	for (i = 0; i < t; i++)
-		qos->going[q[i]] = wfq_table[t][i] *
-				   list_num[i] / weight;
-}
-
-void qos_fq(struct tx_t *qos)
-{
-	int i, j, t, k, q[4] = {0}, list_num[4] = {0, 0, 0, 0};
-
-	for (i = 0, t = 0; i < 4; i++) {
-		for (j = 0; j < MAX_LUT_NUM; j++)
-			list_num[i] += get_list_num(&qos->q_list[i].p_list[j].head_list);
-		if (list_num[i] > 0) {
-			q[t] = i;
-			t++;
-		}
-	}
-	if (0 == t)
-		return;
-	/* vi & bk*/
-	if ((2 == t) && (1 == q[0]) && (2 == q[1])) {
-		qos->going[SPRDWL_AC_VI] = fd_special_table[0][0];
-		qos->going[SPRDWL_AC_BE] = fd_special_table[0][1];
-
-		if (list_num[SPRDWL_AC_VI] < qos->going[1])
-			qos->going[SPRDWL_AC_VI] =
-				list_num[SPRDWL_AC_VI];
-		if (list_num[SPRDWL_AC_BE] < qos->going[2])
-			qos->going[SPRDWL_AC_BE] =
-				list_num[SPRDWL_AC_BE];
-		return;
-	}
-	/*bk & be*/
-	if ((2 == t) && (2 == q[0]) && (3 == q[1])) {
-		qos->going[2] = fd_special_table[1][0];
-		qos->going[3] = fd_special_table[1][1];
-
-		if (list_num[SPRDWL_AC_BE] < qos->going[2])
-			qos->going[SPRDWL_AC_BE] =
-				list_num[SPRDWL_AC_BE];
-		if (list_num[SPRDWL_AC_BK] < qos->going[3])
-			qos->going[SPRDWL_AC_BK] =
-				list_num[SPRDWL_AC_BK];
-		return;
-	}
-
-	for (i = 0; i < t; i++) {
-		k = 0;
-		qos->going[q[i]] = fq_table[t][i];
-		if (list_num[q[i]]  < qos->going[q[i]]) {
-			k = list_num[q[i]];
-			qos->going[q[i]] = k;
-		}
-	}
-}
-
-/*get time slot ratio between higher priority stream and lower*/
-int qos_fq_ratio(struct tx_t *qos)
-{
-	int i, j, t, q[4] = {0};
-
-	for (i = 0, t = 0; i < 4; i++) {
-		for (j = 0; j < MAX_LUT_NUM; j++) {
-			if (!list_empty(&qos->q_list[i].p_list[j].head_list)) {
-				q[t] = i;
-				t++;
-				break;
-			}
-		}
-	}
-	if (0 == t)
-		return t;
-	/*vi & vo, two streams coexist based on WFA spec*/
-	if ((2 == t) && (0 == q[0]) && (1 == q[1])) {
-		qos->ratio = fd_ratio_table[0];
-		qos->ac_index = SPRDWL_AC_VO;
-		return t;
-	}
-	/* vi & be*/
-	if ((2 == t) && (1 == q[0]) && (2 == q[1])) {
-		qos->ratio = fd_ratio_table[1];
-		qos->ac_index = SPRDWL_AC_VI;
-		return t;
-	}
-	/*be & bk*/
-	if ((2 == t) && (2 == q[0]) && (3 == q[1])) {
-		qos->ratio = fd_ratio_table[2];
-		qos->ac_index = SPRDWL_AC_BE;
-		return t;
-	}
-	/*ac_index indicate which two qos streams coexist*/
-	qos->ac_index = SPRDWL_AC_MAX;
-	qos->ratio = 0;
-	return t;
-}
-
-void qos_sched(struct tx_t *qos, struct qos_list **q, int *num)
-{
-	int round, j;
-
-	if (0 == g_qos_enable) {
-		*q = &qos->q_list[SPRDWL_AC_BE];
-		for (j = 0; j < MAX_LUT_NUM; j++)
-			*num += get_list_num(&qos->q_list[SPRDWL_AC_BE].p_list[j].head_list);
-		return;
-	}
-
-	for (round = 0;  round < 4; round++) {
-		if ((SPRDWL_AC_VO == qos->index) &&
-			(0 == qos->going[SPRDWL_AC_VO]))
-			/*qos_fq(qos);*/
-			qos_wfq(qos);
-		if (qos->going[qos->index] > 0)
-			break;
-		qos->index = INCR_RING_BUFF_INDX(qos->index, 4);
-	}
-	*q = &qos->q_list[qos->index];
-	*num = qos->going[qos->index];
-}
-#endif
 int get_list_num(struct list_head *list)
 {
 	int num = 0;
